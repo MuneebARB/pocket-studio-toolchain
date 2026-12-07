@@ -1,0 +1,102 @@
+name: Pocket Studio - Android ARM64 Dart SDK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocket-dart-android-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DART_REV: d684a576a6aa954ae107a03b2b4e1d61c3bebe93
+      DART_VERSION: 3.12.2
+      DEPOT_TOOLS_METRICS: '0'
+      RBE: '0'
+    steps:
+      - name: Prepare disposable Linux runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h /
+          # These directories are on the disposable GitHub runner, not your PC.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /usr/local/share/powershell
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl xz-utils unzip zip build-essential pkg-config file binutils
+          df -h /
+          free -h
+      - name: Fetch official source and Android dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          echo "$GITHUB_WORKSPACE/depot_tools" >> "$GITHUB_PATH"
+          mkdir -p source
+          cd source
+          cat > .gclient <<'GCLIENT'
+          solutions = [{
+              "name": "sdk",
+              "url": "https://dart.googlesource.com/sdk.git",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {
+                  "download_android_deps": True,
+              },
+          }]
+          GCLIENT
+          gclient sync --no-history --revision "sdk@$DART_REV" --jobs 4
+          test "$(git -C sdk rev-parse HEAD)" = "$DART_REV"
+          df -h /
+      - name: Cross-compile Android ARM64 SDK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$GITHUB_WORKSPACE/source/sdk"
+          python3 tools/build.py --no-rbe --mode=release --arch=arm64 --os=android create_sdk
+          df -h /
+      - name: Verify architecture and package build output
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$GITHUB_WORKSPACE/source/sdk"
+          sdk_dir=$(find out -type d -name dart-sdk -path '*Android*' -print -quit)
+          test -n "$sdk_dir"
+          test -f "$sdk_dir/bin/dart"
+          file "$sdk_dir/bin/dart"
+          readelf -h "$sdk_dir/bin/dart" | grep -E 'Machine:.*AArch64'
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          artifact="$GITHUB_WORKSPACE/artifacts"
+          {
+            echo "Dart version: $DART_VERSION"
+            echo "Dart source: $(git rev-parse HEAD)"
+            echo "Depot tools: $(git -C "$GITHUB_WORKSPACE/depot_tools" rev-parse HEAD)"
+            echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            file "$sdk_dir/bin/dart"
+            readelf -h -l -d "$sdk_dir/bin/dart"
+            echo 'Runtime execution on Android is not yet tested.'
+          } > "$artifact/build-info.txt"
+          cp LICENSE "$artifact/DART-LICENSE.txt"
+          gclient revinfo -a > "$artifact/dependency-revisions.txt"
+          tar -czf "$artifact/dart-sdk-android-arm64.tar.gz" -C "$(dirname "$sdk_dir")" dart-sdk
+          cd "$artifact"
+          sha256sum dart-sdk-android-arm64.tar.gz > SHA256SUMS.txt
+          ls -lh
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pocket-dart-3.12.2-android-arm64
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Final disk report
+        if: always()
+        run: df -h /
