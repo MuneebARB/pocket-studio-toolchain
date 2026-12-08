@@ -535,7 +535,7 @@ jobs:
                       val signer = ApkSigner.SignerConfig.Builder("PocketPreview", key, listOf(cert)).build()
                       ApkSigner.Builder(listOf(signer)).setInputApk(unsigned).setOutputApk(signed)
                           .setMinSdkVersion(26).setV1SigningEnabled(false).setV2SigningEnabled(true)
-                          .setV3SigningEnabled(false).setV4SigningEnabled(false).setDebuggableApkPermitted(true).sign()
+                          .setV3SigningEnabled(false).setV4SigningEnabled(false).setDebuggableApkPermitted(true).build().sign()
                       val verified = ApkVerifier.Builder(signed).build().verify()
                       check(verified.isVerified && verified.isVerifiedUsingV2Scheme) { "APK signature verification failed: ${verified.errors}" }
                       ZipFile(signed).use { zip ->
