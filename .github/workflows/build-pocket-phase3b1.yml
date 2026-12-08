@@ -1,0 +1,1455 @@
+name: Pocket Studio - Phase 3B1 APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Retrieve our verified Dart SDK artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Disable xtrace around the authenticated request.
+          set +x
+          curl --fail --silent --show-error --location --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16044469274/zip" -o sdk-artifact.zip
+          set -x
+          echo '045f9eaebabffa938e66407516caa9ceba8ca8b0287b1a714d8ceb0e586ea28f  sdk-artifact.zip' | sha256sum -c -
+          mkdir sdk-artifact
+          unzip -q sdk-artifact.zip -d sdk-artifact
+          cd sdk-artifact
+          sha256sum -c SHA256SUMS.txt
+          grep -F 'd684a576a6aa954ae107a03b2b4e1d61c3bebe93' build-info.txt
+          tar -xzf dart-sdk-android-arm64.tar.gz dart-sdk/bin/dartvm dart-sdk/bin/dartaotruntime dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot
+          for f in dart-sdk/bin/dartaotruntime dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot; do
+            file "$f"
+            readelf -h "$f" | grep -E 'Machine:.*AArch64'
+          done
+          file dart-sdk/bin/dartvm
+          readelf -h dart-sdk/bin/dartvm | grep -E 'Machine:.*AArch64'
+          readelf -l dart-sdk/bin/dartvm | grep -F '/system/bin/linker64'
+          readelf -d dart-sdk/bin/dartvm
+      - name: Prepare official Flutter and Android tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch 3.44.5 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          git -C "$RUNNER_TEMP/flutter" rev-parse HEAD | grep '^f94f4fc76b'
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter --version
+          flutter config --no-analytics
+          flutter precache --android
+          java -version
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          flutter create --no-pub --platforms=android --org com.pocketstudio --project-name pocket_studio pocket_studio
+      - name: Prepare relocatable Flutter compiler inputs and host smoke test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PUB_CACHE="$RUNNER_TEMP/pocket-pub-cache"
+          mkdir -p "$RUNNER_TEMP/kernel-sample/lib" "$GITHUB_WORKSPACE/compiler-bundle"
+          cd "$RUNNER_TEMP/kernel-sample"
+          cat > pubspec.yaml <<'YAML'
+          name: pocket_kernel_sample
+          publish_to: none
+          environment:
+            sdk: '>=3.12.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            intl: ^0.20.2
+            http: ^1.5.0
+            provider: ^6.1.5
+            uuid: ^4.5.1
+            path: ^1.9.1
+            crypto: ^3.0.6
+            yaml: ^3.1.3
+            pub_semver: ^2.2.0
+          YAML
+          flutter pub get
+          mkdir -p lib/screens lib/widgets
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:pocket_kernel_sample/screens/home.dart';
+          void main() => runApp(const MaterialApp(home: Home()));
+          DART
+          cat > lib/screens/home.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import '../widgets/message.dart';
+          class Home extends StatelessWidget {
+            const Home({super.key});
+            @override Widget build(BuildContext context) => const Scaffold(body: Center(child: Message()));
+          }
+          DART
+          cat > lib/widgets/message.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:intl/intl.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:provider/provider.dart';
+          import 'package:uuid/uuid.dart';
+          class Message extends StatelessWidget {
+            const Message({super.key});
+            @override Widget build(BuildContext context) => Provider<String>.value(
+              value: const Uuid().v4(),
+              child: Consumer<String>(builder: (context, value, _) => Text('${NumberFormat.decimalPattern().format(12345)} ${http.Request("GET", Uri.parse("https://example.invalid")).method} $value')),
+            );
+          }
+          DART
+          cat > catalog_tool.dart <<'DART'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:yaml/yaml.dart';
+          void main(List<String> args) {
+            final config = File('.dart_tool/package_config.json').absolute;
+            final entries = (jsonDecode(config.readAsStringSync()) as Map)['packages'] as List;
+            final lock = loadYaml(File('pubspec.lock').readAsStringSync()) as Map;
+            final locked = lock['packages'] as Map;
+            final catalog = <String, dynamic>{};
+            for (final raw in entries) {
+              final p = raw as Map;
+              final name = p['name'] as String;
+              if (name == 'pocket_kernel_sample') continue;
+              final rawRoot = config.uri.resolve(p['rootUri'] as String);
+              final root = rawRoot.path.endsWith('/') ? rawRoot : rawRoot.replace(path: '${rawRoot.path}/');
+              final spec = loadYaml(File.fromUri(root.resolve('pubspec.yaml')).readAsStringSync()) as Map;
+              final record = locked[name] as Map;
+              final deps = spec['dependencies'] as Map? ?? {};
+              catalog[name] = {
+                'version': record['version'].toString(),
+                'source': record['source'].toString(),
+                'description': record['description'],
+                'dependencies': deps.keys.map((k) => k.toString()).toList()..sort(),
+              };
+            }
+            for (final item in catalog.values) {
+              for (final dep in item['dependencies'] as List) {
+                if (!catalog.containsKey(dep)) throw StateError('Unresolved transitive dependency: $dep');
+              }
+            }
+            final output = jsonEncode(catalog);
+            File(args.single).writeAsStringSync(output);
+          }
+          DART
+          "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/dart" --packages=.dart_tool/package_config.json catalog_tool.dart "$GITHUB_WORKSPACE/catalog.json"
+          python3 - <<'PYCODE'
+          import json, os, shutil
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse, unquote
+          root = Path(os.environ['GITHUB_WORKSPACE']) / 'compiler-bundle'
+          flutter = Path(os.environ['RUNNER_TEMP']) / 'flutter'
+          engine = flutter / 'bin/cache/artifacts/engine/common/flutter_patched_sdk'
+          assert (engine / 'platform_strong.dill').is_file(), engine
+          shutil.copytree(engine, root / 'flutter_patched_sdk')
+          config = Path('.dart_tool/package_config.json').resolve()
+          data = json.loads(config.read_text())
+          for package in data['packages']:
+              name = package['name']
+              if name == 'pocket_kernel_sample':
+                  package['rootUri'] = './'
+                  continue
+              uri = urlparse(urljoin(config.as_uri(), package['rootUri']))
+              assert uri.scheme == 'file' and not uri.netloc, uri
+              src = Path(unquote(uri.path))
+              dest = root / 'packages' / name
+              dest.mkdir(parents=True)
+              lib = package.get('packageUri', 'lib/')
+              assert lib == 'lib/', (name, lib)
+              shutil.copytree(src / 'lib', dest / 'lib')
+              for f in src.iterdir():
+                  if f.is_file() and (f.name.upper().startswith(('LICENSE', 'NOTICE', 'COPYING')) or f.name == 'pubspec.yaml'):
+                      shutil.copy2(f, dest / f.name)
+              package['rootUri'] = f'packages/{name}/'
+          # Avoid carrying absolute host-specific metadata into the phone.
+          clean = {'configVersion': data['configVersion'], 'packages': data['packages']}
+          (root / 'package_config.json').write_text(json.dumps(clean, indent=2))
+          # Exercise project package mapping with an absolute staged source root.
+          import copy
+          smoke = copy.deepcopy(clean)
+          for p in smoke['packages']:
+              if p['name'] == 'pocket_kernel_sample': p['rootUri'] = Path.cwd().as_uri() + '/'
+              else: p['rootUri'] = (root / p['rootUri']).as_uri() + '/'
+          (Path(os.environ['RUNNER_TEMP']) / 'host-project-packages.json').write_text(json.dumps(smoke))
+          shutil.copy2(flutter / 'LICENSE', root / 'FLUTTER-LICENSE.txt')
+          print('Bundled packages:', [p['name'] for p in data['packages']])
+          PYCODE
+          bundle="$GITHUB_WORKSPACE/compiler-bundle"
+          host_sdk="$RUNNER_TEMP/flutter/bin/cache/dart-sdk"
+          "$host_sdk/bin/dart" --version 2>&1 | grep -F "Dart SDK version: 3.12.2"
+          "$host_sdk/bin/dartaotruntime" "$host_sdk/bin/snapshots/frontend_server_aot.dart.snapshot" \
+            --sdk-root="$bundle/flutter_patched_sdk/" --target=flutter \
+            --packages="$RUNNER_TEMP/host-project-packages.json" --output-dill="$RUNNER_TEMP/host-test.dill" \
+            "$PWD/lib/main.dart"
+          python3 - <<'PYCODE'
+          import os, zipfile
+          from pathlib import Path
+          f = Path(os.environ['RUNNER_TEMP']) / 'host-test.dill'
+          with f.open('rb') as inp:
+              assert inp.read(4) == bytes.fromhex('90abcdef'), 'Invalid kernel magic'
+          print('Host Flutter kernel bytes:', f.stat().st_size)
+          root = Path(os.environ['GITHUB_WORKSPACE']) / 'compiler-bundle'
+          out = Path(os.environ['GITHUB_WORKSPACE']) / 'flutter-compiler-inputs.zip'
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for p in sorted(root.rglob('*')):
+                  if p.is_file(): z.write(p, p.relative_to(root).as_posix())
+          print('Compiler input ZIP bytes:', out.stat().st_size)
+          PYCODE
+      - name: Build matching debug preview template
+        shell: bash
+        run: |
+          set -euxo pipefail
+          flutter create --no-pub --platforms=android --org com.pocketstudio --project-name pocket_preview pocket_preview
+          cd pocket_preview
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          void main() => runApp(const MaterialApp(home: Scaffold(body: Center(child: Text('TEMPLATE ONLY - kernel not replaced')))));
+          DART
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path('android/app/build.gradle.kts')
+          s = p.read_text().replace('android {', 'android {\n    packaging {\n        jniLibs { useLegacyPackaging = true }\n    }', 1)
+          s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26').replace('ndkVersion = flutter.ndkVersion', 'ndkVersion = "28.2.13676358"')
+          assert 'applicationId = "com.pocketstudio.pocket_preview"' in s
+          s = s.replace('applicationId = "com.pocketstudio.pocket_preview"', 'applicationId = "com.pocketstudio.pocket_preview.phase3b1"')
+          p.write_text(s)
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          p.write_text(p.read_text().replace('android:label="pocket_preview"', 'android:label="Pocket Preview 3B1"'))
+          p = Path('android/app/src/debug/AndroidManifest.xml')
+          p.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" />')
+          PYCODE
+          flutter pub get
+          flutter build apk --debug --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-debug.apk "$GITHUB_WORKSPACE/preview-template.apk"
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          "$sdk/build-tools/36.0.0/aapt" dump badging "$GITHUB_WORKSPACE/preview-template.apk" | grep "package: name='com.pocketstudio.pocket_preview.phase3b1'"
+          "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/preview-template.apk" | tee "$RUNNER_TEMP/preview-permissions.txt"
+          ! grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/preview-permissions.txt"
+          python3 - <<'PYCODE'
+          import os, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile(Path(os.environ['GITHUB_WORKSPACE'])/'preview-template.apk') as z:
+              assert 'lib/arm64-v8a/libflutter.so' in z.namelist()
+              assert 'lib/arm64-v8a/libapp.so' not in z.namelist()
+              with z.open('assets/flutter_assets/kernel_blob.bin') as f:
+                  assert f.read(4) == bytes.fromhex('90abcdef')
+              assert all(i.compress_type == zipfile.ZIP_DEFLATED for i in z.infolist() if i.filename.startswith('lib/') and i.filename.endswith('.so')), 'Expected extracted native libraries'
+          PYCODE
+          cd "$GITHUB_WORKSPACE"
+      - name: Write Pocket Studio source (Phase 0 and 1B preserved)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd pocket_studio
+          mkdir -p native_engine android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import json
+          catalog = json.loads(Path('../catalog.json').read_text())
+          # Dart string literal: escape $ interpolation in addition to JSON escaping.
+          encoded = json.dumps(json.dumps(catalog, separators=(',', ':')), ensure_ascii=True).replace('$', chr(92) + '$')
+          Path('lib/package_catalog.dart').write_text('const packageCatalogJson = ' + encoded + ';\n')
+          p = Path('pubspec.yaml')
+          t = p.read_text()
+          assert t.count('dependencies:\n') >= 1
+          p.write_text(t.replace('dependencies:\n', 'dependencies:\n  yaml: ^3.1.3\n  pub_semver: ^2.2.0\n', 1))
+          PYCODE
+          cat > lib/dependencies.dart <<'POCKET_SOURCE'
+          import 'dart:convert';
+          import 'package:yaml/yaml.dart';
+          import 'package:pub_semver/pub_semver.dart';
+          import 'package:pocket_studio/package_catalog.dart';
+
+          final Map<String, dynamic> packageCatalog = Map<String, dynamic>.from(jsonDecode(packageCatalogJson) as Map);
+          String defaultManifest(String name) => "name: $name\npublish_to: none\nenvironment:\n  sdk: '>=3.12.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n";
+          Map<String, dynamic> parseManifest(String text) {
+            if (utf8.encode(text).length > 65536) throw const FormatException('Manifest exceeds 64 KiB');
+            final doc = loadYaml(text);
+            if (doc is! Map || doc.keys.any((k) => k is! String)) throw const FormatException('Expected a pubspec mapping');
+            return Map<String, dynamic>.from(doc);
+          }
+          class CachedResolution {
+            CachedResolution(this.names, this.lock, this.languageVersion);
+            final List<String> names;
+            final String lock;
+            final String languageVersion;
+          }
+          CachedResolution resolveCached(String name, String manifest) {
+            final spec = parseManifest(manifest);
+            if (spec['name'] != name) throw const FormatException('pubspec name must match project name');
+            if (packageCatalog.containsKey(name)) throw const FormatException('Project name conflicts with cached package');
+            for (final k in ['dependency_overrides', 'workspace', 'resolution']) {
+              if (spec.containsKey(k)) throw FormatException('$k is not supported in the offline resolver');
+            }
+            final environment = spec['environment'];
+            if (environment is! Map || environment['sdk'] is! String) throw const FormatException('environment.sdk is required');
+            final sdk = VersionConstraint.parse(environment['sdk'] as String);
+            if (!sdk.allows(Version.parse('3.12.2'))) throw const FormatException('Project SDK constraint excludes Dart 3.12.2');
+            final lower = sdk is VersionRange ? sdk.min : null;
+            if (lower == null || lower.major < 2 || (lower.major == 2 && lower.minor < 12)) throw const FormatException('Use a bounded null-safe SDK constraint');
+            final language = '${lower.major}.${lower.minor}';
+            final flutterConstraint = environment['flutter'];
+            if (flutterConstraint != null && (flutterConstraint is! String || !VersionConstraint.parse(flutterConstraint).allows(Version.parse('3.44.5')))) throw const FormatException('Flutter SDK constraint excludes 3.44.5');
+            final flutter = spec['flutter'];
+            if (flutter != null && flutter is! Map) throw const FormatException('Invalid flutter section');
+            if (flutter is Map) {
+              for (final k in ['assets', 'fonts', 'shaders', 'plugin', 'generate']) {
+                final value = flutter[k];
+                if (value != null && value != false && !(value is List && value.isEmpty)) throw FormatException('flutter.$k requires a future build phase');
+              }
+            }
+            final raw = spec['dependencies'];
+            if (raw is! Map || raw.keys.any((k) => k is! String)) throw const FormatException('dependencies mapping required');
+            final direct = Map<String, dynamic>.from(raw);
+            final flutterDep = direct['flutter'];
+            if (flutterDep is! Map || flutterDep.length != 1 || flutterDep['sdk'] != 'flutter') throw const FormatException('Declare flutter: {sdk: flutter}');
+            final included = <String>{};
+            void visit(String dep) {
+              final entry = packageCatalog[dep] as Map?;
+              if (entry == null) throw FormatException('Package $dep is not in the offline cache');
+              if (!included.add(dep)) return;
+              for (final child in entry['dependencies'] as List) { visit(child as String); }
+            }
+            for (final item in direct.entries) {
+              final entry = packageCatalog[item.key] as Map?;
+              if (entry == null) throw FormatException('Package ${item.key} is not cached');
+              if (item.key != 'flutter') {
+                if (entry['source'] != 'hosted' || (item.value != null && item.value is! String)) throw FormatException('Unsupported dependency source: ${item.key}');
+                final constraint = VersionConstraint.parse(item.value as String? ?? 'any');
+                if (!constraint.allows(Version.parse(entry['version'] as String))) throw FormatException('${item.key}: requested ${item.value}, cached ${entry['version']}');
+              }
+              visit(item.key);
+            }
+            final names = included.toList()..sort();
+            final lock = <String,dynamic>{
+              'format': 'pocket-cached-resolution-v1', 'dart': '3.12.2', 'flutter': '3.44.5',
+              'packages': {for (final n in names) n: {'version': packageCatalog[n]['version'], 'source': packageCatalog[n]['source'], 'description': packageCatalog[n]['description'], 'dependency': direct.containsKey(n) ? 'direct main' : 'transitive'}},
+            };
+            return CachedResolution(names, const JsonEncoder.withIndent('  ').convert(lock), language);
+          }
+          POCKET_SOURCE
+          cat > lib/main.dart <<'POCKET_SOURCE'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:pocket_studio/dependencies.dart';
+          
+          void main() => runApp(const PocketStudio());
+          
+          class PocketStudio extends StatelessWidget {
+            const PocketStudio({super.key});
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData(colorSchemeSeed: Colors.teal, brightness: Brightness.dark, useMaterial3: true),
+              home: const EngineLab(),
+            );
+          }
+          
+          class EngineLab extends StatefulWidget {
+            const EngineLab({super.key});
+            @override
+            State<EngineLab> createState() => _EngineLabState();
+          }
+          
+          class _EngineLabState extends State<EngineLab> with WidgetsBindingObserver {
+            static const channel = MethodChannel('pocketstudio/engine');
+            final editor = TextEditingController(text: "void main() {\n  print('Hello Pocket Studio');\n}\n");
+            String device = 'Reading device information...';
+            String log = 'Ready. Run the native engine test.';
+            bool busy = false;
+            bool dartBusy = false;
+            bool? passed;
+            bool flutterMode = false;
+            bool showDetails = false;
+            String details = '';
+            Directory? projectRoot;
+            final List<LocalProject> projects = [];
+            LocalProject? project;
+            String selectedFile = 'lib/main.dart';
+            String dartBuffer = dartSample;
+            bool previewAvailable = false;
+            String? storageError;
+            bool projectLoading = false;
+          
+            void switchMode(bool mode) {
+              if (mode == flutterMode) return;
+              if (!saveCurrent()) return;
+              setState(() {
+                flutterMode = mode;
+                editor.text = mode ? (project?.files[selectedFile] ?? '') : dartBuffer;
+                previewAvailable = false;
+              });
+            }
+          
+            bool saveCurrent() {
+              if (!flutterMode) { dartBuffer = editor.text; return true; }
+              final p = project;
+              if (p == null) return true;
+              final old = p.files[selectedFile];
+              p.files[selectedFile] = editor.text;
+              try {
+                p.validate();
+                persist(p);
+                storageError = null;
+                return true;
+              } catch (e) {
+                if (old != null) p.files[selectedFile] = old;
+                setState(() => storageError = 'Save failed: $e');
+                return false;
+              }
+            }
+          
+            void persist(LocalProject p) {
+              final root = projectRoot;
+              if (root == null) throw StateError('Project storage unavailable');
+              final file = File('${root.path}/${p.id}.json');
+              final tmp = File('${file.path}.tmp');
+              tmp.writeAsStringSync(jsonEncode(p.toJson()), flush: true);
+              tmp.renameSync(file.path);
+            }
+          
+            void rememberSelection() {
+              try {
+                final root = projectRoot;
+                if (root == null || project == null) return;
+                final file = File('${root.path}/selection.json');
+                final tmp = File('${file.path}.tmp');
+                tmp.writeAsStringSync(jsonEncode({'id': project!.id, 'file': selectedFile}), flush: true);
+                tmp.renameSync(file.path);
+              } catch (e) { storageError = 'Selection save failed: $e'; }
+            }
+          
+            void openProject(LocalProject p, {String file = 'lib/main.dart'}) {
+              setState(() {
+                project = p;
+                selectedFile = p.files.containsKey(file) ? file : 'lib/main.dart';
+                if (flutterMode) editor.text = p.files[selectedFile]!;
+                previewAvailable = false;
+                rememberSelection();
+              });
+            }
+          
+            void loadProjects(String path) {
+              final root = Directory('$path/projects_v1')..createSync(recursive: true);
+              projectRoot = root;
+              final issues = <String>[];
+              for (final f in root.listSync(followLinks: false).whereType<File>()) {
+                if (!RegExp(r'/p_[0-9]+\.json$').hasMatch(f.path)) continue;
+                try {
+                  if (f.lengthSync() > 12 * 1024 * 1024) throw StateError('Project record too large');
+                  final p = LocalProject.fromJson(jsonDecode(f.readAsStringSync()) as Map<String, dynamic>);
+                  p.validate();
+                  if (!f.path.endsWith('/${p.id}.json')) throw StateError('Project ID mismatch');
+                  projects.add(p);
+                } catch (e) { issues.add(f.path.split('/').last); }
+              }
+              projects.sort((a,b) => a.name.compareTo(b.name));
+              if (projects.isEmpty && issues.isEmpty) {
+                final p = newSample('pocket_demo');
+                persist(p);
+                projects.add(p);
+              }
+              LocalProject? chosen = projects.isEmpty ? null : projects.first;
+              String file = 'lib/main.dart';
+              try {
+                final sel = jsonDecode(File('${root.path}/selection.json').readAsStringSync()) as Map<String, dynamic>;
+                for (final p in projects) { if (p.id == sel['id']) { chosen = p; break; } }
+                file = sel['file'] as String? ?? file;
+              } catch (_) { /* No previous selection. */ }
+              if (chosen != null) openProject(chosen, file: file);
+              if (issues.isNotEmpty) storageError = 'Unreadable project records preserved: ${issues.join(', ')}';
+            }
+          
+            LocalProject newSample(String name) => LocalProject(
+              'p_${DateTime.now().microsecondsSinceEpoch}', name, {
+                'lib/main.dart': "import 'package:flutter/material.dart';\nimport 'package:$name/screens/counter.dart';\n\nvoid main() => runApp(const MaterialApp(home: Counter()));\n",
+                'lib/screens/counter.dart': "import 'package:flutter/material.dart';\n${flutterSample.substring(flutterSample.indexOf('class Counter'))}",
+              });
+          
+            Future<String?> askText(String title, String hint) async {
+              String value = '';
+              return showDialog<String>(context: context, builder: (context) => AlertDialog(
+                title: Text(title), content: TextField(autofocus: true, onChanged: (v) => value = v, decoration: InputDecoration(hintText: hint)),
+                actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(context, value.trim()), child: const Text('Create'))],
+              ));
+            }
+            void reportError(Object error) { if (mounted) setState(() => storageError = '$error'); }
+          
+            Future<void> createProject() async {
+              if (!saveCurrent()) return;
+              final name = await askText('New Flutter project', 'my_app');
+              if (!mounted || name == null) return;
+              try {
+                final p = newSample(name); p.validate(); persist(p); projects.add(p); openProject(p);
+              } catch (e) { reportError(e); }
+            }
+          
+            Future<void> createFile() async {
+              if (!saveCurrent() || project == null) return;
+              final path = await askText('New Dart file', 'lib/widgets/example.dart');
+              if (!mounted || path == null) return;
+              final p = project!;
+              try {
+                if (!LocalProject.validPath(path)) throw const FormatException('Use a .dart path inside lib/');
+                if (p.files.containsKey(path)) throw StateError('File already exists');
+                p.files[path] = '// $path\n';
+                try { p.validate(); persist(p); } catch (_) { p.files.remove(path); rethrow; }
+                openProject(p, file: path);
+              } catch (e) { reportError(e); }
+            }
+          
+            Future<void> importProject() async {
+              if (!saveCurrent()) return;
+              setState(() => projectLoading = true);
+              try {
+                final data = await channel.invokeMapMethod<String, dynamic>('importProject');
+                if (!mounted || data == null) return;
+                final p = LocalProject('p_${DateTime.now().microsecondsSinceEpoch}', data['name'] as String, Map<String,String>.from(data['files'] as Map), manifest: data['manifest'] as String?);
+                p.validate(); persist(p); projects.add(p); openProject(p);
+                setState(() => storageError = 'Imported Dart files and pubspec.yaml. Resolve cached packages before building. Assets and Android settings are not imported.');
+              } catch (e) { reportError(e); }
+              finally { if (mounted) setState(() => projectLoading = false); }
+            }
+          
+            Future<void> editManifest() async {
+              if (!saveCurrent() || project == null) return;
+              final p = project!;
+              final controller = TextEditingController(text: p.manifest);
+              final result = await showDialog<String>(context: context, builder: (context) => AlertDialog(
+                title: const Text('pubspec.yaml'),
+                content: SizedBox(width: 540, child: TextField(controller: controller, minLines: 8, maxLines: 16, autocorrect: false, enableSuggestions: false, style: const TextStyle(fontFamily: 'monospace'))),
+                actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(context, controller.text), child: const Text('Save'))],
+              ));
+              // Dispose after the dialog has finished its reverse transition.
+              Future<void>.delayed(const Duration(milliseconds: 500), controller.dispose);
+              if (!mounted || result == null) return;
+              saveManifest(p, result);
+            }
+            void saveManifest(LocalProject p, String value) {
+              final old = p.manifest;
+              final oldLock = p.dependencyLock;
+              try {
+                final spec = parseManifest(value);
+                if (spec['name'] != p.name) throw const FormatException('pubspec name must match project name');
+                p.manifest = value; p.dependencyLock = '';
+                p.validate(); persist(p);
+                setState(() { previewAvailable = false; storageError = null; });
+              } catch (e) { p.manifest = old; p.dependencyLock = oldLock; reportError(e); }
+            }
+            Future<void> browsePackages() async {
+              if (!saveCurrent() || project == null) return;
+              final p = project!;
+              String query = '';
+              final names = packageCatalog.keys.where((n) => packageCatalog[n]['source'] == 'hosted').toList()..sort();
+              final picked = await showDialog<String>(context: context, builder: (context) => StatefulBuilder(builder: (context, update) => AlertDialog(
+                title: const Text('Bundled offline package cache'),
+                content: SizedBox(width: 420, height: 320, child: Column(children: [
+                  TextField(decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Search cached packages'), onChanged: (v) => update(() => query = v.toLowerCase())),
+                  Expanded(child: ListView(children: names.where((n) => n.contains(query)).map((n) => ListTile(title: Text(n), subtitle: Text('Cached ${packageCatalog[n]['version']}'), onTap: () => Navigator.pop(context, n))).toList())),
+                ])),
+                actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
+              )));
+              if (!mounted || picked == null) return;
+              // Preserve original YAML, including comments and unknown fields; do not silently rewrite it.
+              final declaration = '  $picked: ${packageCatalog[picked]['version']}';
+              await Clipboard.setData(ClipboardData(text: declaration));
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Copied $declaration. Paste under dependencies in pubspec.yaml.')));
+              await editManifest();
+            }
+            CachedResolution resolveProject(LocalProject p) {
+              final result = resolveCached(p.name, p.manifest);
+              final old = p.dependencyLock;
+              p.dependencyLock = result.lock;
+              try { persist(p); } catch (_) { p.dependencyLock = old; rethrow; }
+              return result;
+            }
+            void resolvePackages() {
+              if (!saveCurrent() || project == null) return;
+              try {
+                final result = resolveProject(project!);
+                setState(() { passed = true; log = 'OFFLINE CACHE RESOLUTION\n${result.names.length} packages resolved\n${result.names.map((n) => '$n ${packageCatalog[n]['version']}').join('\n')}'; details = ''; storageError = null; });
+              } catch (e) { setState(() { passed = false; log = 'DEPENDENCY ERROR\n$e'; details = ''; previewAvailable = false; }); }
+            }
+            Future<void> showLock() async {
+              final value = project?.dependencyLock ?? '';
+              await showDialog<void>(context: context, builder: (context) => AlertDialog(title: const Text('Pocket dependency lock (JSON)'), content: SizedBox(width: 480, child: SingleChildScrollView(child: SelectableText(value.isEmpty ? 'Resolve cached packages first.' : value))), actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))]));
+            }
+            void selectFile(String? path) {
+              if (path == null || !saveCurrent()) return;
+              openProject(project!, file: path);
+            }
+          
+            @override
+            void didChangeAppLifecycleState(AppLifecycleState state) {
+              if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) saveCurrent();
+            }
+          
+            static const dartSample = "void main() {\n  print('Hello Pocket Studio');\n}\n";
+            static const flutterSample = r"""
+          import 'package:flutter/material.dart';
+          void main() => runApp(const MaterialApp(home: Counter()));
+          class Counter extends StatefulWidget {
+            const Counter({super.key});
+            @override
+            State<Counter> createState() => _CounterState();
+          }
+          class _CounterState extends State<Counter> {
+            int count = 0;
+            @override
+            Widget build(BuildContext context) => Scaffold(
+              appBar: AppBar(title: const Text('Made on Mobile')),
+              body: Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Text('Pocket Studio — local Flutter preview'),
+                Text('$count', style: const TextStyle(fontSize: 48)),
+                FilledButton(onPressed: () => setState(() => count++), child: const Text('Add 1')),
+                TextButton(onPressed: () => setState(() => count = 0), child: const Text('Reset')),
+              ])),
+            );
+          }
+          """;
+            Future<void> compileFlutter() => compileOrPreview(false);
+            Future<void> compileOrPreview(bool preview) async {
+              if (project == null || !saveCurrent()) return;
+              final p = project!;
+              setState(() { previewAvailable = false; busy = true; dartBusy = true; passed = null; details = ''; log = preview ? 'Compiling and packaging local preview...' : 'Compiling Flutter kernel locally...'; });
+              try {
+                final resolved = resolveProject(p);
+                final r = await channel.invokeMapMethod<String, dynamic>(preview ? 'buildPreview' : 'compileFlutter', {'source': p.files['lib/main.dart'], 'projectName': p.name, 'projectFiles': Map<String,String>.of(p.files), 'packageNames': resolved.names, 'languageVersion': resolved.languageVersion, 'manifest': p.manifest, 'dependencyLock': resolved.lock});
+                if (!mounted) return;
+                final ok = r?['exit'] == 0 && r?['reason'] == 'completed' && r?['kernelValid'] == true && (!preview || r?['previewReady'] == true);
+                setState(() {
+                  passed = ok;
+                  previewAvailable = preview && ok;
+                  details = r?['output'] as String? ?? '';
+                  log = '${preview ? 'PREVIEW APK BUILD' : 'FLUTTER KERNEL COMPILATION'}\nProject: ${p.name} (${p.files.length} Dart files)\nExit code: ${r?['exit']}\nStatus: ${r?['reason']}\nElapsed: ${r?['elapsedMs']} ms\nKernel verified: ${r?['kernelValid']}\nKernel bytes: ${r?['kernelBytes']}\nSHA256: ${r?['kernelHash']}\nKernel file: ${r?['kernelPath']}${preview ? '\nPreview ready: ${r?['previewReady']}\nAPK bytes: ${r?['previewBytes']}\nAPK SHA256: ${r?['previewHash']}' : ''}';
+                  if (!ok) showDetails = true;
+                });
+              } catch (e) { if (mounted) setState(() { passed = false; log = '$e'; }); }
+              finally { if (mounted) setState(() { busy = false; dartBusy = false; }); }
+            }
+            Future<void> exportPreview() async {
+              try {
+                final saved = await channel.invokeMethod<bool>('exportPreview');
+                if (mounted && saved == true) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Preview APK saved. Open it in Files to install.')));
+              } catch (e) { if (mounted) setState(() { passed = false; log = '$e'; }); }
+            }
+            @override
+            void initState() { super.initState(); WidgetsBinding.instance.addObserver(this); loadDevice(); }
+            Future<void> loadDevice() async {
+              try {
+                final info = await channel.invokeMapMethod<String, dynamic>('deviceInfo');
+                if (!mounted) return;
+                final path = info?['filesDir'] as String?;
+                if (path != null) loadProjects(path);
+                setState(() => device = 'Android ${info?['android']} • API ${info?['api']}\nABI: ${info?['abis']}\nTarget API: ${info?['target']}');
+              } catch (e) { if (mounted) setState(() => device = '$e'); }
+            }
+            Future<void> run({bool negative = false}) async {
+              setState(() { busy = true; passed = null; log = 'Launching packaged native process...'; });
+              try {
+                final r = await channel.invokeMapMethod<String, dynamic>('probe', {'source': editor.text, 'negative': negative});
+                if (!mounted) return;
+                setState(() {
+                  passed = r?['passed'] == true;
+                  log = '${negative ? 'NEGATIVE TEST' : 'NATIVE PROCESS TEST'}\n'
+                      'Exit code: ${r?['exit']}\n${r?['output']}\n'
+                      '${negative ? '' : 'Expected FNV1A: ${r?['expectedHash']}\n'}'
+                      'Executable: ${r?['executable']}';
+                });
+              } catch (e) {
+                if (mounted) setState(() { passed = false; log = '$e'; });
+              } finally { if (mounted) setState(() => busy = false); }
+            }
+            Future<void> runDart({bool versionOnly = false}) async {
+              setState(() { busy = true; dartBusy = true; passed = null; details = ''; log = 'Launching packaged Dart VM...'; });
+              try {
+                final r = await channel.invokeMapMethod<String, dynamic>(versionOnly ? 'dartVersion' : 'runDart', {'source': editor.text});
+                if (!mounted) return;
+                setState(() {
+                  passed = r?['exit'] == 0 && r?['reason'] == 'completed' && (!versionOnly || (r?['output'] as String? ?? '').contains('3.12.2'));
+                  log = '${versionOnly ? 'DART VERSION' : 'DART EXECUTION'}\n'
+                      '${r?['output']}\nExit code: ${r?['exit']}\nStatus: ${r?['reason']}\n'
+                      'Elapsed: ${r?['elapsedMs']} ms\nExecutable: ${r?['executable']}';
+                });
+              } catch (e) {
+                if (mounted) setState(() { passed = false; log = '$e'; });
+              } finally { if (mounted) setState(() { busy = false; dartBusy = false; }); }
+            }
+            Future<void> stopDart() async {
+              try { await channel.invokeMethod<void>('stopDart'); }
+              catch (e) { if (mounted) setState(() => log = '$log\nStop error: $e'); }
+            }
+            @override
+            void dispose() { WidgetsBinding.instance.removeObserver(this); editor.dispose(); super.dispose(); }
+            @override
+            Widget build(BuildContext context) => Scaffold(
+              appBar: AppBar(title: const Text('Pocket Studio | Engine Lab')),
+              body: SafeArea(child: ListView(padding: const EdgeInsets.all(16), children: [
+                Text('PHASE 3B1 • OFFLINE PACKAGES', style: Theme.of(context).textTheme.labelLarge),
+                const SizedBox(height: 8),
+                Card(child: Padding(padding: const EdgeInsets.all(16), child: Text(device))),
+                const SizedBox(height: 12),
+                SegmentedButton<bool>(segments: const [ButtonSegment(value: false, label: Text('Dart')), ButtonSegment(value: true, label: Text('Flutter'))], selected: {flutterMode}, onSelectionChanged: busy || projectLoading ? null : (v) => switchMode(v.first)),
+                const SizedBox(height: 8),
+                if (flutterMode) ...[
+                  Wrap(spacing: 8, runSpacing: 4, children: [
+                    OutlinedButton.icon(onPressed: busy || projectLoading || projectRoot == null ? null : createProject, icon: const Icon(Icons.create_new_folder), label: const Text('New project')),
+                    OutlinedButton.icon(onPressed: busy || projectLoading || projectRoot == null ? null : importProject, icon: const Icon(Icons.archive_outlined), label: const Text('Import ZIP')),
+                    OutlinedButton.icon(onPressed: busy || projectLoading || project == null ? null : createFile, icon: const Icon(Icons.note_add_outlined), label: const Text('New file')),
+                  ]),
+                  if (projectLoading) const LinearProgressIndicator(),
+                  if (projects.isNotEmpty) DropdownButton<LocalProject>(isExpanded: true, value: project, items: projects.map((p) => DropdownMenuItem(value: p, child: Text(p.name, overflow: TextOverflow.ellipsis))).toList(), onChanged: busy || projectLoading ? null : (p) { if (p != null && saveCurrent()) openProject(p); }),
+                  if (project != null) ...[
+                    Text('Project files (${project!.files.length}) • lib/main.dart is the entry point'),
+                    Container(constraints: const BoxConstraints(maxHeight: 180), decoration: BoxDecoration(border: Border.all(color: Colors.white24), borderRadius: BorderRadius.circular(8)), child: ListView(shrinkWrap: true, children: (project!.files.keys.toList()..sort()).map((path) => ListTile(dense: true, selected: path == selectedFile, leading: const Icon(Icons.description_outlined), title: Text(path, style: const TextStyle(fontSize: 12)), onTap: busy || projectLoading ? null : () => selectFile(path))).toList())),
+                    const SizedBox(height: 8),
+                    const Text('Dart sources and manifest saved locally. Fixed verified package cache; no network.'),
+                    Wrap(spacing: 8, runSpacing: 4, children: [
+                      OutlinedButton(onPressed: busy || projectLoading ? null : editManifest, child: const Text('pubspec.yaml')),
+                      OutlinedButton(onPressed: busy || projectLoading ? null : browsePackages, child: const Text('Search cached packages')),
+                      FilledButton.tonal(onPressed: busy || projectLoading ? null : resolvePackages, child: const Text('Resolve cached packages')),
+                      OutlinedButton(onPressed: busy || projectLoading ? null : showLock, child: const Text('Dependency lock')),
+                    ]),
+                  ],
+                ] else OutlinedButton(onPressed: busy ? null : () => setState(() { editor.text = dartSample; dartBuffer = dartSample; }), child: const Text('Load Dart sample')),
+                if (storageError != null) Text(storageError!, style: const TextStyle(color: Colors.amber)),
+                const Text('Source — runs locally'),
+                const SizedBox(height: 8),
+                TextField(controller: editor, minLines: 6, maxLines: 14, readOnly: busy || projectLoading || (flutterMode && project == null),
+                  onChanged: (_) { setState(() => previewAvailable = false); saveCurrent(); },
+                  autocorrect: false, enableSuggestions: false,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                  decoration: InputDecoration(border: const OutlineInputBorder(), labelText: flutterMode ? selectedFile : 'main.dart')),
+                const SizedBox(height: 12),
+                FilledButton.icon(onPressed: busy || flutterMode ? null : () => runDart(), icon: const Icon(Icons.play_arrow), label: const Text('Run Dart')),
+                OutlinedButton(onPressed: busy || projectLoading ? null : () => runDart(versionOnly: true), child: const Text('Check Dart version')),
+                OutlinedButton(onPressed: dartBusy ? stopDart : null, child: const Text('Stop Dart / compiler')),
+                const Divider(),
+                FilledButton.icon(onPressed: busy || projectLoading || !flutterMode || project == null ? null : compileFlutter, icon: const Icon(Icons.build), label: const Text('Compile Flutter kernel')),
+                FilledButton.icon(onPressed: busy || projectLoading || !flutterMode || project == null ? null : () => compileOrPreview(true), icon: const Icon(Icons.play_arrow), label: const Text('Build Flutter preview')),
+                OutlinedButton(onPressed: busy || projectLoading || !previewAvailable ? null : exportPreview, child: const Text('Save preview APK')),
+                const Divider(),
+                FilledButton.icon(onPressed: busy || projectLoading ? null : () => run(), icon: const Icon(Icons.play_arrow), label: const Text('Run native engine')),
+                OutlinedButton(onPressed: busy || projectLoading ? null : () => run(negative: true), child: const Text('Test missing-file error')),
+                if (busy) const LinearProgressIndicator(),
+                const SizedBox(height: 16),
+                Row(children: [const Expanded(child: Text('BUILD ENGINE CONSOLE')), if (passed != null) Text(passed! ? 'PASS' : 'FAIL', style: TextStyle(color: passed! ? Colors.greenAccent : Colors.redAccent, fontWeight: FontWeight.bold))]),
+                const SizedBox(height: 8),
+                Container(padding: const EdgeInsets.all(12), decoration: BoxDecoration(color: Colors.black38, borderRadius: BorderRadius.circular(12)), child: SelectableText(log, style: const TextStyle(fontFamily: 'monospace', fontSize: 12))),
+                if (details.isNotEmpty) TextButton(onPressed: () => setState(() => showDetails = !showDetails), child: Text(showDetails ? 'Hide compiler details' : 'Show compiler details')),
+                if (details.isNotEmpty && showDetails) SelectableText(details, style: const TextStyle(fontFamily: 'monospace', fontSize: 11)),
+                TextButton.icon(onPressed: () => Clipboard.setData(ClipboardData(text: '$device\n$log\n$details')), icon: const Icon(Icons.copy), label: const Text('Copy diagnostics')),
+                const Text('Experimental VM: run only code you trust. The process shares this app’s permissions and files. No network permission in the release build. Preview is a separate debug APK using a fixed template and a local test signing key. Multi-file lib/ projects only. Imports preserve pubspec.yaml. Only fixed cached versions are resolved; no live Pub, assets or native plugins. No general Gradle build or plugin support yet.'),
+              ])),
+            );
+          }
+          
+          class LocalProject {
+            LocalProject(this.id, this.name, this.files, {String? manifest, this.dependencyLock = ''}) : manifest = manifest ?? defaultManifest(name);
+            String manifest;
+            String dependencyLock;
+            final String id;
+            final String name;
+            final Map<String,String> files;
+            static bool validPath(String path) => path.length <= 240 && RegExp(r'^lib/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.dart$').hasMatch(path);
+            void validate() {
+              if (!RegExp(r'^p_[0-9]+$').hasMatch(id) || !RegExp(r'^[a-z][a-z0-9_]{0,63}$').hasMatch(name)) throw const FormatException('Use a lowercase Dart package name, e.g. my_app');
+              if (packageCatalog.containsKey(name) || name == 'pocket_kernel_sample') throw const FormatException('Project name conflicts with a bundled package');
+              if (!files.containsKey('lib/main.dart') || files.length > 200) throw const FormatException('Project needs lib/main.dart and at most 200 Dart files');
+              int total = 0;
+              for (final e in files.entries) {
+                if (!validPath(e.key)) throw FormatException('Invalid Dart path: ${e.key}');
+                final bytes = utf8.encode(e.value).length;
+                if (bytes > 256 * 1024) throw FormatException('File exceeds 256 KiB: ${e.key}');
+                total += bytes;
+              }
+              if (total > 4 * 1024 * 1024) throw const FormatException('Project source exceeds 4 MiB');
+              if (utf8.encode(manifest).length > 65536 || utf8.encode(dependencyLock).length > 262144) throw const FormatException('Manifest or lock too large');
+            }
+            Map<String,dynamic> toJson() => {'id': id, 'name': name, 'files': files, 'manifest': manifest, 'dependencyLock': dependencyLock};
+            factory LocalProject.fromJson(Map<String,dynamic> json) => LocalProject(json['id'] as String, json['name'] as String, Map<String,String>.from(json['files'] as Map), manifest: json['manifest'] as String?, dependencyLock: json['dependencyLock'] as String? ?? '');
+          }
+          POCKET_SOURCE
+          cat > android/app/src/main/kotlin/com/pocketstudio/pocket_studio/MainActivity.kt <<'POCKET_SOURCE'
+          package com.pocketstudio.pocket_studio
+          
+          import android.os.Build
+          import android.content.Intent
+          import android.app.Activity
+          import android.security.keystore.KeyGenParameterSpec
+          import android.security.keystore.KeyProperties
+          import java.security.KeyStore
+          import java.security.KeyPairGenerator
+          import java.security.PrivateKey
+          import java.security.cert.X509Certificate
+          import java.util.zip.ZipFile
+          import java.util.zip.ZipOutputStream
+          import java.util.zip.ZipEntry
+          import com.android.apksig.ApkSigner
+          import com.android.apksig.ApkVerifier
+          import android.os.Handler
+          import android.os.Looper
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import org.json.JSONObject
+          import android.net.Uri
+          import java.util.zip.ZipInputStream
+          import java.security.MessageDigest
+          import java.util.concurrent.Executors
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicReference
+          
+          class MainActivity : FlutterActivity() {
+              private val worker = Executors.newSingleThreadExecutor()
+              private val main = Handler(Looper.getMainLooper())
+              private val dartBusy = AtomicBoolean(false)
+              private val cancelled = AtomicBoolean(false)
+              private val active = AtomicReference<Process?>(null)
+              private var exportResult: MethodChannel.Result? = null
+              private var importResult: MethodChannel.Result? = null
+              private val previewFile: File get() = File(filesDir, "preview/signed.apk")
+          
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pocketstudio/engine")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "deviceInfo" -> result.success(mapOf(
+                                  "android" to Build.VERSION.RELEASE,
+                                  "api" to Build.VERSION.SDK_INT,
+                                  "abis" to Build.SUPPORTED_ABIS.joinToString(", "),
+                                  "target" to applicationInfo.targetSdkVersion,
+                                  "nativeDir" to applicationInfo.nativeLibraryDir,
+                                  "filesDir" to filesDir.absolutePath
+                              ))
+                              "probe" -> {
+                                  val source = call.argument<String>("source") ?: ""
+                                  val negative = call.argument<Boolean>("negative") ?: false
+                                  worker.execute {
+                                      try {
+                                          val report = runProbe(source, negative)
+                                          main.post { result.success(report) }
+                                      } catch (e: Exception) {
+                                          main.post { result.error("PROBE_ERROR", e.toString(), null) }
+                                      }
+                                  }
+                              }
+                              "importProject" -> {
+                                  if (dartBusy.get() || exportResult != null || importResult != null) result.error("BUSY", "Another operation is active", null)
+                                  else {
+                                      importResult = result
+                                      try {
+                                          startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                              addCategory(Intent.CATEGORY_OPENABLE)
+                                              type = "*/*"
+                                              putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                                          }, 2402)
+                                      } catch (e: Exception) { importResult = null; result.error("IMPORT", e.toString(), null) }
+                                  }
+                              }
+                              "exportPreview" -> {
+                                  if (dartBusy.get() || exportResult != null) {
+                                      result.error("BUSY", "Another operation is active", null)
+                                  } else if (!previewFile.isFile) {
+                                      result.error("NO_PREVIEW", "Build a Flutter preview first", null)
+                                  } else {
+                                      exportResult = result
+                                      try {
+                                          startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                              addCategory(Intent.CATEGORY_OPENABLE)
+                                              type = "application/vnd.android.package-archive"
+                                              putExtra(Intent.EXTRA_TITLE, "PocketPreview-3A.apk")
+                                          }, 2401)
+                                      } catch (e: Exception) {
+                                          exportResult = null
+                                          result.error("EXPORT", e.toString(), null)
+                                      }
+                                  }
+                              }
+                              "dartVersion", "runDart", "compileFlutter", "buildPreview" -> {
+                                  if (!dartBusy.compareAndSet(false, true)) {
+                                      result.error("BUSY", "Dart process already running", null)
+                                  } else {
+                                      cancelled.set(false)
+                                      val versionOnly = call.method == "dartVersion"
+                                      val preview = call.method == "buildPreview"
+                                      val flutterCompile = call.method == "compileFlutter" || preview
+                                      val source = call.argument<String>("source") ?: ""
+                                      val projectName = call.argument<String>("projectName")
+                                      val projectFiles = call.argument<Map<String, String>>("projectFiles")
+                                      val packageNames = call.argument<List<String>>("packageNames")
+                                      val languageVersion = call.argument<String>("languageVersion")
+                                      val manifest = call.argument<String>("manifest")
+                                      val dependencyLock = call.argument<String>("dependencyLock")
+                                      worker.execute {
+                                          try {
+                                              if (preview) check(!previewFile.exists() || previewFile.delete()) { "Cannot clear stale preview" }
+                                              val report = runDart(source, versionOnly, flutterCompile, projectName, projectFiles, packageNames, languageVersion, manifest, dependencyLock).toMutableMap()
+                                              if (preview && report["kernelValid"] == true && !cancelled.get()) {
+                                                  report.putAll(buildPreview(File(report["kernelPath"] as String)))
+                                              }
+                                              main.post { result.success(report) }
+                                          } catch (e: Exception) {
+                                              main.post { result.error("DART_ERROR", e.toString(), null) }
+                                          } finally { dartBusy.set(false) }
+                                      }
+                                  }
+                              }
+                              "stopDart" -> {
+                                  cancelled.set(true)
+                                  active.get()?.destroyForcibly()
+                                  result.success(null)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+          
+              @Deprecated("Android document picker callback")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 2402) {
+                      val reply = importResult ?: return
+                      importResult = null
+                      val uri = data?.data
+                      if (resultCode != Activity.RESULT_OK || uri == null) { reply.success(null); return }
+                      worker.execute {
+                          try { val report = importZip(uri); main.post { reply.success(report) } }
+                          catch (e: Exception) { main.post { reply.error("IMPORT", e.toString(), null) } }
+                      }
+                      return
+                  }
+                  if (requestCode != 2401) return
+                  val reply = exportResult ?: return
+                  exportResult = null
+                  val uri = data?.data
+                  if (resultCode != Activity.RESULT_OK || uri == null) { reply.success(false); return }
+                  worker.execute {
+                      try {
+                          check(previewFile.isFile)
+                          val stream = contentResolver.openOutputStream(uri, "wt") ?: error("Cannot open selected file")
+                          stream.use { out -> previewFile.inputStream().use { it.copyTo(out) } }
+                          main.post { reply.success(true) }
+                      } catch (e: Exception) { main.post { reply.error("EXPORT", e.toString(), null) } }
+                  }
+              }
+          
+              private fun validProjectPath(path: String): Boolean = path.length <= 240 && Regex("^lib/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\\.dart$").matches(path)
+          
+              private fun validateProject(name: String, sources: Map<String, String>) {
+                  require(Regex("^[a-z][a-z0-9_]{0,63}$").matches(name)) { "Invalid project package name" }
+                  require(name !in setOf("flutter", "sky_engine", "collection", "meta", "characters", "vector_math", "material_color_utilities", "pocket_kernel_sample")) { "Reserved package name" }
+                  require(sources.containsKey("lib/main.dart") && sources.size <= 200) { "Need lib/main.dart and at most 200 Dart files" }
+                  var total = 0L
+                  for ((path, source) in sources) {
+                      require(validProjectPath(path)) { "Invalid source path: $path" }
+                      val n = source.toByteArray(Charsets.UTF_8).size
+                      require(n <= 256 * 1024) { "Source file too large: $path" }
+                      total += n
+                  }
+                  require(total <= 4L * 1024 * 1024) { "Project exceeds 4 MiB of Dart source" }
+              }
+          
+              private fun importZip(uri: Uri): Map<String, Any> {
+                  val temp = File.createTempFile("project-import-", ".zip", cacheDir)
+                  try {
+                      val raw = contentResolver.openInputStream(uri) ?: error("Cannot read ZIP")
+                      raw.use { input -> temp.outputStream().use { out ->
+                          val buf = ByteArray(65536); var total = 0L
+                          while (true) { val n = input.read(buf); if (n < 0) break; total += n; require(total <= 32L * 1024 * 1024) { "ZIP exceeds 32 MiB" }; out.write(buf, 0, n) }
+                      } }
+                      ZipFile(temp).use { zip ->
+                          val entries = zip.entries().asSequence().toList()
+                          require(entries.size <= 10000) { "ZIP has too many entries" }
+                          val names = HashSet<String>()
+                          for (entry in entries) {
+                              val n = entry.name.removeSuffix("/")
+                              require(n.isNotEmpty() && !n.startsWith("/") && !n.contains('\\') && !n.contains(':') && n.split('/').none { it.isEmpty() || it == "." || it == ".." }) { "Unsafe ZIP entry" }
+                              require(names.add(n)) { "Duplicate ZIP entry" }
+                          }
+                          val roots = entries.filter { !it.isDirectory && (it.name == "pubspec.yaml" || it.name.endsWith("/pubspec.yaml")) }.map { it.name.removeSuffix("pubspec.yaml") }.filter { root -> zip.getEntry(root + "lib/main.dart")?.isDirectory == false }
+                          require(roots.size == 1) { "ZIP must contain exactly one Flutter project with pubspec.yaml and lib/main.dart" }
+                          val root = roots.single()
+                          fun read(entry: ZipEntry, limit: Int): String {
+                              require(entry.size in 0..limit.toLong()) { "Entry too large: ${entry.name}" }
+                              val bytes = zip.getInputStream(entry).use { input ->
+                                  val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192)
+                                  while (true) { val n = input.read(buf); if (n < 0) break; require(out.size() + n <= limit) { "Entry too large" }; out.write(buf, 0, n) }
+                                  out.toByteArray()
+                              }
+                              return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+                          }
+                          val manifest = read(zip.getEntry(root + "pubspec.yaml"), 65536)
+                          val name = Regex("(?m)^name:[ \t]*([a-z][a-z0-9_]{0,63})[ \t]*(?:#.*)?$").find(manifest)?.groupValues?.get(1) ?: error("Expected an unquoted Dart package name in pubspec.yaml")
+                          val sources = linkedMapOf<String, String>()
+                          var total = 0L
+                          for (entry in entries) {
+                              if (entry.isDirectory || !entry.name.startsWith(root + "lib/") || !entry.name.endsWith(".dart")) continue
+                              val path = entry.name.removePrefix(root)
+                              require(validProjectPath(path)) { "Unsupported Dart path: $path" }
+                              require(sources.size < 200) { "Too many Dart files" }
+                              val source = read(entry, 256 * 1024)
+                              total += source.toByteArray(Charsets.UTF_8).size
+                              require(total <= 4L * 1024 * 1024) { "Project exceeds 4 MiB" }
+                              sources[path] = source
+                          }
+                          validateProject(name, sources)
+                          return mapOf("name" to name, "files" to sources, "manifest" to manifest)
+                      }
+                  } finally { temp.delete() }
+              }
+          
+              private fun stageProject(dir: File, name: String, sources: Map<String, String>, bundle: File, selected: List<String>, language: String, manifest: String, lock: String): File {
+                  validateProject(name, sources)
+                  val root = File(dir, "project")
+                  check(!root.exists() || root.deleteRecursively())
+                  check(root.mkdirs())
+                  for ((path, source) in sources) {
+                      val f = File(root, path).canonicalFile
+                      check(f.path.startsWith(root.canonicalPath + File.separator))
+                      check(f.parentFile!!.isDirectory || f.parentFile!!.mkdirs())
+                      f.writeText(source, Charsets.UTF_8)
+                  }
+                  require(selected.size <= 200 && selected.toSet().size == selected.size && "flutter" in selected)
+                  require(Regex("^[0-9]+[.][0-9]+$").matches(language)) { "Invalid language version" }
+                  require(manifest.toByteArray(Charsets.UTF_8).size <= 65536 && lock.toByteArray(Charsets.UTF_8).size <= 262144)
+                  File(root, "pubspec.yaml").writeText(manifest)
+                  File(root, "pocket-dependencies.lock.json").writeText(lock)
+                  val config = JSONObject(File(bundle, "package_config.json").readText())
+                  val packages = config.getJSONArray("packages")
+                  val filtered = org.json.JSONArray()
+                  val remaining = selected.toMutableSet()
+                  var found = false
+                  for (i in 0 until packages.length()) {
+                      val p = packages.getJSONObject(i)
+                      if (p.getString("name") == "pocket_kernel_sample") {
+                          p.put("name", name).put("rootUri", root.toURI().toString()).put("packageUri", "lib/").put("languageVersion", language)
+                          filtered.put(p)
+                          found = true
+                      } else {
+                          check(p.getString("name") != name) { "Package name conflict" }
+                          if (remaining.remove(p.getString("name"))) {
+                              p.put("rootUri", File(bundle, p.getString("rootUri")).toURI().toString())
+                              filtered.put(p)
+                          }
+                      }
+                  }
+                  check(found && remaining.isEmpty()) { "Missing package mapping: $remaining" }
+                  config.put("packages", filtered)
+                  File(dir, "project-packages.json").writeText(config.toString())
+                  return File(root, "lib/main.dart")
+              }
+          
+              private fun fileHash(file: File): String {
+                  val digest = MessageDigest.getInstance("SHA-256")
+                  file.inputStream().use { input ->
+                      val buf = ByteArray(65536)
+                      while (true) { val n = input.read(buf); if (n < 0) break; digest.update(buf, 0, n) }
+                  }
+                  return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+              }
+          
+              private fun buildPreview(kernel: File): Map<String, Any> {
+                  val dir = previewFile.parentFile!!
+                  check(dir.isDirectory || dir.mkdirs())
+                  check(dir.usableSpace > 220L * 1024 * 1024) { "Need at least 220 MiB free for preview packaging" }
+                  val template = File(dir, "template.apk")
+                  val unsigned = File(dir, "unsigned.apk")
+                  val signed = File(dir, "pending.apk")
+                  val kernelName = "assets/flutter_assets/kernel_blob.bin"
+                  val start = android.os.SystemClock.elapsedRealtime()
+                  try {
+                      assets.open("preview-template.apk").use { src -> template.outputStream().use { src.copyTo(it) } }
+                      ZipFile(template).use { original ->
+                          check(original.getEntry(kernelName) != null)
+                          ZipOutputStream(unsigned.outputStream().buffered()).use { zip ->
+                              val entries = original.entries()
+                              while (entries.hasMoreElements()) {
+                                  check(!cancelled.get()) { "Stopped" }
+                                  val entry = entries.nextElement()
+                                  val name = entry.name
+                                  if (entry.isDirectory || name.startsWith("META-INF/") && (name.endsWith(".SF") || name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC") || name == "META-INF/MANIFEST.MF")) continue
+                                  val out = ZipEntry(name)
+                                  // Android requires resources.arsc to remain uncompressed; signer aligns it.
+                                  if (name == "resources.arsc") {
+                                      out.method = ZipEntry.STORED
+                                      out.size = entry.size
+                                      out.compressedSize = entry.size
+                                      out.crc = entry.crc
+                                  } else out.method = ZipEntry.DEFLATED
+                                  zip.putNextEntry(out)
+                                  if (name == kernelName) kernel.inputStream().use { it.copyTo(zip) }
+                                  else original.getInputStream(entry).use { it.copyTo(zip) }
+                                  zip.closeEntry()
+                              }
+                          }
+                      }
+                      check(!cancelled.get()) { "Stopped" }
+                      val alias = "pocket-preview-test-v1"
+                      val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                      if (!store.containsAlias(alias)) {
+                          KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore").apply {
+                              initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+                                  .setKeySize(2048).setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA512)
+                                  .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS).build())
+                              generateKeyPair()
+                          }
+                      }
+                      val key = store.getKey(alias, null) as PrivateKey
+                      val cert = store.getCertificate(alias) as X509Certificate
+                      val signer = ApkSigner.SignerConfig.Builder("PocketPreview", key, listOf(cert)).build()
+                      ApkSigner.Builder(listOf(signer)).setInputApk(unsigned).setOutputApk(signed)
+                          .setMinSdkVersion(26).setV1SigningEnabled(false).setV2SigningEnabled(true)
+                          .setV3SigningEnabled(false).setV4SigningEnabled(false).setDebuggableApkPermitted(true).build().sign()
+                      val verified = ApkVerifier.Builder(signed).build().verify()
+                      check(verified.isVerified && verified.isVerifiedUsingV2Scheme) { "APK signature verification failed: ${verified.errors}" }
+                      ZipFile(signed).use { zip ->
+                          val actual = MessageDigest.getInstance("SHA-256")
+                          zip.getInputStream(zip.getEntry(kernelName)).use { input ->
+                              val buf = ByteArray(65536)
+                              while (true) { val n = input.read(buf); if (n < 0) break; actual.update(buf, 0, n) }
+                          }
+                          check(actual.digest().joinToString("") { "%02x".format(it.toInt() and 255) } == fileHash(kernel)) { "Packaged kernel mismatch" }
+                      }
+                      check(!cancelled.get()) { "Stopped" }
+                      check(signed.renameTo(previewFile)) { "Cannot publish preview" }
+                      return mapOf("previewReady" to true, "previewBytes" to previewFile.length(), "previewHash" to fileHash(previewFile), "previewElapsedMs" to (android.os.SystemClock.elapsedRealtime() - start))
+                  } finally { template.delete(); unsigned.delete(); signed.delete() }
+              }
+          
+              private fun runProbe(source: String, negative: Boolean): Map<String, Any> {
+                  val data = source.toByteArray(Charsets.UTF_8)
+                  require(data.size <= 65536) { "Input exceeds 64 KiB" }
+                  val dir = File(filesDir, "phase0").apply { check(isDirectory || mkdirs()) }
+                  val input = File(dir, "input.txt").apply { writeBytes(data) }
+                  val missing = File(dir, "missing-input.txt")
+                  check(!missing.exists()) { "Negative-test path already exists" }
+                  val executable = File(applicationInfo.nativeLibraryDir, "libpocket_engine.so")
+                  check(executable.isFile) { "Packaged engine not found: $executable" }
+                  check(executable.canExecute()) { "Engine is not executable: $executable" }
+                  val outputFile = File.createTempFile("probe-", ".log", cacheDir)
+                  try {
+                      val process = ProcessBuilder(executable.absolutePath, "--probe",
+                          (if (negative) missing else input).absolutePath)
+                          .directory(dir).redirectErrorStream(true).redirectOutput(outputFile).start()
+                      try {
+                          if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                              process.destroyForcibly()
+                              throw IllegalStateException("Native process timed out")
+                          }
+                          val exit = process.exitValue()
+                          val output = outputFile.inputStream().buffered().use { stream ->
+                              val buffer = ByteArray(4096)
+                              val size = stream.read(buffer)
+                              if (size < 0) "" else String(buffer, 0, size, Charsets.UTF_8)
+                          }
+                          var hash = 0x811c9dc5u
+                          for (byte in data) hash = (hash xor (byte.toInt() and 255).toUInt()) * 16777619u
+                          val expected = hash.toString(16).padStart(8, '0')
+                          val lines = output.lineSequence().toSet()
+                          val pass = if (negative) exit == 3 && output.contains("Input file") else
+                              exit == 0 && "ARCH=arm64" in lines && "BYTES=${data.size}" in lines && "FNV1A=$expected" in lines
+                          return mapOf("passed" to pass, "exit" to exit, "output" to output,
+                              "expectedHash" to expected, "bytes" to data.size,
+                              "executable" to executable.absolutePath)
+                      } finally {
+                          if (process.isAlive) process.destroyForcibly()
+                      }
+                  } finally { outputFile.delete() }
+              }
+          
+              private fun prepareCompiler(): File {
+                  val root = File(filesDir, "flutter_inputs_v1")
+                  if (File(root, ".ready").isFile && File(root, "package_config.json").isFile && File(root, "flutter_patched_sdk/platform_strong.dill").isFile) return root
+                  val temp = File(filesDir, "flutter_inputs_tmp")
+                  check(!temp.exists() || temp.deleteRecursively())
+                  check(temp.mkdirs())
+                  var total = 0L
+                  var count = 0
+                  try {
+                      assets.open("flutter-compiler-inputs.zip").use { raw ->
+                          ZipInputStream(raw.buffered()).use { zip ->
+                              val buffer = ByteArray(65536)
+                              while (true) {
+                                  check(!cancelled.get()) { "Stopped" }
+                                  val entry = zip.nextEntry ?: break
+                                  check(++count <= 30000) { "Too many compiler files" }
+                                  val f = File(temp, entry.name).canonicalFile
+                                  check(f.path.startsWith(temp.canonicalPath + File.separator)) { "Invalid archive entry" }
+                                  if (entry.isDirectory) { check(f.isDirectory || f.mkdirs()) }
+                                  else {
+                                      check(f.parentFile!!.isDirectory || f.parentFile!!.mkdirs())
+                                      f.outputStream().use { out ->
+                                          while (true) {
+                                              check(!cancelled.get()) { "Stopped" }
+                                              val n = zip.read(buffer)
+                                              if (n < 0) break
+                                              total += n
+                                              check(total <= 512L * 1024 * 1024) { "Compiler input size limit" }
+                                              out.write(buffer, 0, n)
+                                          }
+                                      }
+                                  }
+                                  zip.closeEntry()
+                              }
+                          }
+                      }
+                      check(File(temp, "package_config.json").isFile && File(temp, "flutter_patched_sdk/platform_strong.dill").isFile)
+                      File(temp, ".ready").writeText("phase3b1")
+                      check(!root.exists() || root.deleteRecursively())
+                      check(temp.renameTo(root))
+                      return root
+                  } finally { if (temp.exists()) temp.deleteRecursively() }
+              }
+          
+              private fun runDart(source: String, versionOnly: Boolean, flutterCompile: Boolean, projectName: String? = null, projectFiles: Map<String, String>? = null, packageNames: List<String>? = null, languageVersion: String? = null, manifest: String? = null, dependencyLock: String? = null): Map<String, Any> {
+                  val bytes = source.toByteArray(Charsets.UTF_8)
+                  require(bytes.size <= (if (flutterCompile) 256 * 1024 else 65536)) { "Source exceeds size limit" }
+                  val dir = File(filesDir, if (flutterCompile) "phase3b1" else "phase1b").apply { check(isDirectory || mkdirs()) }
+                  val input = File(dir, "main.dart")
+                  if (!versionOnly) input.writeBytes(bytes)
+                  val executable = File(applicationInfo.nativeLibraryDir, if (flutterCompile) "libpocket_aotruntime.so" else "libpocket_dartvm.so")
+                  check(executable.isFile && executable.canExecute()) { "Packaged Dart VM not executable: $executable" }
+                  val kernel = File(dir, "app.dill")
+                  val cmd = if (flutterCompile) {
+                      check(!kernel.exists() || kernel.delete()) { "Cannot delete stale kernel" }
+                      val bundle = prepareCompiler()
+                      val entry = if (projectName != null && projectFiles != null) stageProject(dir, projectName, projectFiles, bundle, requireNotNull(packageNames), requireNotNull(languageVersion), requireNotNull(manifest), requireNotNull(dependencyLock)) else input
+                      val packages = if (projectName != null && projectFiles != null) File(dir, "project-packages.json") else File(bundle, "package_config.json")
+                      val snapshot = File(applicationInfo.nativeLibraryDir, "libpocket_frontend.so")
+                      check(snapshot.isFile) { "Frontend compiler snapshot missing" }
+                      listOf(executable.absolutePath, snapshot.absolutePath,
+                          "--sdk-root=" + File(bundle, "flutter_patched_sdk").absolutePath + "/",
+                          "--target=flutter", "--packages=" + packages.absolutePath,
+                          "--output-dill=" + kernel.absolutePath, entry.absolutePath)
+                  } else listOf(executable.absolutePath, if (versionOnly) "--version" else input.absolutePath)
+                  val outputFile = File.createTempFile("dart-", ".log", cacheDir)
+                  var reason = "completed"
+                  val started = android.os.SystemClock.elapsedRealtime()
+                  try {
+                      val builder = ProcessBuilder(cmd).directory(dir).redirectErrorStream(true).redirectOutput(outputFile)
+                      builder.environment().apply {
+                          put("HOME", dir.absolutePath)
+                          put("TMPDIR", cacheDir.absolutePath)
+                          put("DART_SUPPRESS_ANALYTICS", "true")
+                          remove("DART_VM_OPTIONS")
+                      }
+                      if (cancelled.get()) return mapOf("exit" to -1, "output" to "", "reason" to "stopped", "executable" to executable.absolutePath, "elapsedMs" to 0L)
+                      val process = builder.start()
+                      active.set(process)
+                      try {
+                          process.outputStream.close()
+                          while (true) {
+                              if (cancelled.get()) { reason = "stopped"; break }
+                              if (outputFile.length() > 262144) { reason = "output limit"; break }
+                              if (android.os.SystemClock.elapsedRealtime() - started > (if (flutterCompile) 180000L else 60000L)) { reason = "timeout"; break }
+                              if (process.waitFor(100, TimeUnit.MILLISECONDS)) break
+                          }
+                          if (process.isAlive) {
+                              process.destroyForcibly()
+                              process.waitFor(2, TimeUnit.SECONDS)
+                          }
+                          val output = outputFile.inputStream().use { stream ->
+                              val buffer = ByteArray(262144)
+                              var count = 0
+                              while (count < buffer.size) {
+                                  val n = stream.read(buffer, count, buffer.size - count)
+                                  if (n <= 0) break
+                                  count += n
+                              }
+                              String(buffer, 0, count, Charsets.UTF_8)
+                          }
+                          if (cancelled.get()) reason = "stopped"
+                          if (outputFile.length() > 262144 && reason == "completed") reason = "output limit"
+                          val exit = if (process.isAlive) -1 else process.exitValue()
+                          val validKernel = flutterCompile && exit == 0 && reason == "completed" && kernel.isFile && kernel.length() > 4 &&
+                              kernel.inputStream().use { it.read() == 0x90 && it.read() == 0xab && it.read() == 0xcd && it.read() == 0xef }
+                          val kernelHash = if (validKernel) {
+                              val digest = MessageDigest.getInstance("SHA-256")
+                              kernel.inputStream().use { stream ->
+                                  val buffer = ByteArray(65536)
+                                  while (true) { val n = stream.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) }
+                              }
+                              digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                          } else ""
+                          return mapOf("exit" to exit, "output" to output, "reason" to reason,
+                              "elapsedMs" to (android.os.SystemClock.elapsedRealtime() - started),
+                              "executable" to executable.absolutePath, "kernelValid" to validKernel,
+                              "kernelBytes" to (if (validKernel) kernel.length() else 0L), "kernelHash" to kernelHash,
+                              "kernelPath" to (if (validKernel) kernel.absolutePath else ""))
+                      } finally {
+                          active.compareAndSet(process, null)
+                          if (process.isAlive) process.destroyForcibly()
+                      }
+                  } finally { outputFile.delete() }
+              }
+          
+              override fun onDestroy() {
+                  cancelled.set(true)
+                  active.get()?.destroyForcibly()
+                  worker.shutdownNow()
+                  super.onDestroy()
+              }
+          }
+          POCKET_SOURCE
+          cat > native_engine/engine.cpp <<'POCKET_SOURCE'
+          // Pocket Studio Phase 0: a small, auditable native process probe.
+          #include <cstdio>
+          #include <cstdint>
+          #include <cstring>
+          #include <unistd.h>
+          
+          int main(int argc, char** argv) {
+            if (argc != 3 || std::strcmp(argv[1], "--probe") != 0) {
+              std::fprintf(stderr, "Usage: pocket_engine --probe FILE\n");
+              return 2;
+            }
+            FILE* file = std::fopen(argv[2], "rb");
+            if (!file) { std::perror("Input file"); return 3; }
+            uint32_t hash = 2166136261u;
+            size_t count = 0;
+            int ch;
+            while ((ch = std::fgetc(file)) != EOF) {
+              if (++count > 65536) {
+                std::fclose(file); std::fprintf(stderr, "Input exceeds 64 KiB\n"); return 4;
+              }
+              hash = (hash ^ static_cast<uint32_t>(ch)) * 16777619u;
+            }
+            if (std::ferror(file)) { std::fclose(file); return 5; }
+            std::fclose(file);
+          #if defined(__aarch64__)
+            const char* arch = "arm64";
+          #elif defined(__x86_64__)
+            const char* arch = "x86_64";
+          #else
+            const char* arch = "other";
+          #endif
+            std::printf("ENGINE=Pocket Native Probe 0.1\nARCH=%s\nPID=%ld\nBYTES=%zu\nFNV1A=%08x\n", arch, static_cast<long>(getpid()), count, static_cast<unsigned>(hash));
+            return 0;
+          }
+          POCKET_SOURCE
+          cat > test/widget_test.dart <<'POCKET_SOURCE'
+          import 'package:flutter/material.dart';
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:pocket_studio/main.dart';
+          import 'package:pocket_studio/dependencies.dart';
+          
+          void main() {
+            test('Offline resolver validates selected versions and closure', () {
+              final base = defaultManifest('test_app');
+              final plain = resolveCached('test_app', base);
+              expect(plain.names, contains('flutter'));
+              expect(plain.names, isNot(contains('uuid')));
+              final extra = resolveCached('test_app', '$base  uuid: any\n  intl: any\n  provider: any\n  http: any\n');
+              expect(extra.names, containsAll(['uuid','intl','provider','http']));
+              expect(extra.lock, contains('pocket-cached-resolution-v1'));
+              expect(() => resolveCached('test_app', '$base  uuid: 0.0.0\n'), throwsFormatException);
+              expect(() => resolveCached('test_app', '$base  missing_pocket_package: any\n'), throwsFormatException);
+              expect(() => resolveCached('test_app', '$base  uuid: {git: invalid}\n'), throwsFormatException);
+            });
+            test('Project path validation and serialization', () {
+              final p = LocalProject('p_123', 'demo', {'lib/main.dart': 'void main() {}', 'lib/screens/home.dart': '// home'});
+              p.validate();
+              expect(LocalProject.fromJson(p.toJson()).files, p.files);
+              expect(LocalProject.validPath('lib/../bad.dart'), isFalse);
+              expect(LocalProject.validPath('/lib/main.dart'), isFalse);
+              expect(LocalProject.validPath('lib/screens/home.dart'), isTrue);
+              expect(() => LocalProject('p_123', 'flutter', p.files).validate(), throwsFormatException);
+              expect(() => LocalProject('p_123', 'demo', {'lib/other.dart': ''}).validate(), throwsFormatException);
+            });
+            testWidgets('Engine lab displays native probe controls', (tester) async {
+              await tester.pumpWidget(const PocketStudio());
+              await tester.pumpAndSettle();
+              expect(find.text('Pocket Studio | Engine Lab'), findsOneWidget);
+              expect(find.text('Dart'), findsOneWidget);
+              expect(find.text('Flutter'), findsOneWidget);
+              expect(find.byType(TextField), findsOneWidget);
+              await tester.scrollUntilVisible(find.text('Run native engine'), 200, scrollable: find.byType(Scrollable).first);
+              expect(find.text('Run native engine'), findsOneWidget);
+            });
+          }
+          POCKET_SOURCE
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path('android/app/build.gradle.kts')
+          s = p.read_text()
+          assert 'android {' in s and 'minSdk = flutter.minSdkVersion' in s and 'ndkVersion = flutter.ndkVersion' in s
+          s = s.replace('android {', 'android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n            keepDebugSymbols += "**/libpocket_*.so"\n        }\n    }', 1)
+          s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26').replace('ndkVersion = flutter.ndkVersion', 'ndkVersion = "28.2.13676358"')
+          assert 'applicationId = "com.pocketstudio.pocket_studio"' in s
+          s = s.replace('applicationId = "com.pocketstudio.pocket_studio"', 'applicationId = "com.pocketstudio.pocket_studio.phase3b1"')
+          s += '\n dependencies { implementation("com.android.tools.build:apksig:8.9.1") }\n'
+          p.write_text(s)
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          s = p.read_text().replace('android:label="pocket_studio"', 'android:label="Pocket Studio 3B1"')
+          assert 'android.permission.INTERNET' not in s
+          p.write_text(s)
+          PYCODE
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          clang="$sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          jni=android/app/src/main/jniLibs/arm64-v8a
+          "$clang" --target=aarch64-linux-android26 -std=c++17 -O2 -Wall -Wextra -fPIE -pie -Wl,-z,max-page-size=16384 -static-libstdc++ native_engine/engine.cpp -o "$jni/libpocket_engine.so"
+          cp ../sdk-artifact/dart-sdk/bin/dartvm "$jni/libpocket_dartvm.so"
+          cp ../sdk-artifact/dart-sdk/bin/dartaotruntime "$jni/libpocket_aotruntime.so"
+          cp ../sdk-artifact/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot "$jni/libpocket_frontend.so"
+          cp ../flutter-compiler-inputs.zip android/app/src/main/assets/flutter-compiler-inputs.zip
+          cp ../preview-template.apk android/app/src/main/assets/preview-template.apk
+          cp ../sdk-artifact/DART-LICENSE.txt android/app/src/main/assets/DART-LICENSE.txt
+          sha256sum "$jni/libpocket_dartvm.so"
+      - name: Analyze, test and build APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd pocket_studio
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build apk --release --target-platform android-arm64
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B1.apk"
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import hashlib
+          apk = Path('../apk-output/PocketStudio-Phase3B1.apk')
+          with ZipFile(apk) as z:
+              for name in ('libpocket_engine.so', 'libpocket_dartvm.so', 'libpocket_aotruntime.so', 'libpocket_frontend.so'):
+                  original = Path('android/app/src/main/jniLibs/arm64-v8a') / name
+                  actual = z.read('lib/arm64-v8a/' + name)
+                  assert hashlib.sha256(actual).digest() == hashlib.sha256(original.read_bytes()).digest(), name
+              assert 'assets/DART-LICENSE.txt' in z.namelist()
+              assert hashlib.sha256(z.read('assets/preview-template.apk')).digest() == hashlib.sha256(Path('android/app/src/main/assets/preview-template.apk').read_bytes()).digest()
+              assert hashlib.sha256(z.read('assets/flutter-compiler-inputs.zip')).digest() == hashlib.sha256(Path('android/app/src/main/assets/flutter-compiler-inputs.zip').read_bytes()).digest()
+          PYCODE
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          "$sdk/build-tools/36.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B1.apk"
+          "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B1.apk" | tee "$GITHUB_WORKSPACE/apk-output/permissions.txt"
+          ! grep -F 'android.permission.INTERNET' "$GITHUB_WORKSPACE/apk-output/permissions.txt"
+          cd "$GITHUB_WORKSPACE/apk-output"
+          cp "$GITHUB_WORKSPACE/catalog.json" ./package-catalog.json
+          sha256sum PocketStudio-Phase3B1.apk > SHA256SUMS.txt
+      - name: Upload Phase 3B1 APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PocketStudio-Phase3B1-APK
+          path: apk-output/
+          if-no-files-found: error
+          retention-days: 7
