@@ -1,0 +1,459 @@
+name: Pocket Studio - Phase 1B APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Retrieve our verified Dart SDK artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Disable xtrace around the authenticated request.
+          set +x
+          curl --fail --silent --show-error --location --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16044469274/zip" -o sdk-artifact.zip
+          set -x
+          echo '045f9eaebabffa938e66407516caa9ceba8ca8b0287b1a714d8ceb0e586ea28f  sdk-artifact.zip' | sha256sum -c -
+          mkdir sdk-artifact
+          unzip -q sdk-artifact.zip -d sdk-artifact
+          cd sdk-artifact
+          sha256sum -c SHA256SUMS.txt
+          grep -F 'd684a576a6aa954ae107a03b2b4e1d61c3bebe93' build-info.txt
+          tar -xzf dart-sdk-android-arm64.tar.gz dart-sdk/bin/dartvm
+          file dart-sdk/bin/dartvm
+          readelf -h dart-sdk/bin/dartvm | grep -E 'Machine:.*AArch64'
+          readelf -l dart-sdk/bin/dartvm | grep -F '/system/bin/linker64'
+          readelf -d dart-sdk/bin/dartvm
+      - name: Prepare official Flutter and Android tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch 3.44.5 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          git -C "$RUNNER_TEMP/flutter" rev-parse HEAD | grep '^f94f4fc76b'
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter --version
+          flutter config --no-analytics
+          flutter precache --android
+          java -version
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          flutter create --no-pub --platforms=android --org com.pocketstudio --project-name pocket_studio pocket_studio
+      - name: Write Pocket Studio source (Phase 0 preserved)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd pocket_studio
+          mkdir -p native_engine android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets
+          cat > lib/main.dart <<'POCKET_SOURCE'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          
+          void main() => runApp(const PocketStudio());
+          
+          class PocketStudio extends StatelessWidget {
+            const PocketStudio({super.key});
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData(colorSchemeSeed: Colors.teal, brightness: Brightness.dark, useMaterial3: true),
+              home: const EngineLab(),
+            );
+          }
+          
+          class EngineLab extends StatefulWidget {
+            const EngineLab({super.key});
+            @override
+            State<EngineLab> createState() => _EngineLabState();
+          }
+          
+          class _EngineLabState extends State<EngineLab> {
+            static const channel = MethodChannel('pocketstudio/engine');
+            final editor = TextEditingController(text: "void main() {\n  print('Hello Pocket Studio');\n}\n");
+            String device = 'Reading device information...';
+            String log = 'Ready. Run the native engine test.';
+            bool busy = false;
+            bool dartBusy = false;
+            bool? passed;
+            @override
+            void initState() { super.initState(); loadDevice(); }
+            Future<void> loadDevice() async {
+              try {
+                final info = await channel.invokeMapMethod<String, dynamic>('deviceInfo');
+                if (!mounted) return;
+                setState(() => device = 'Android ${info?['android']} • API ${info?['api']}\nABI: ${info?['abis']}\nTarget API: ${info?['target']}');
+              } catch (e) { if (mounted) setState(() => device = '$e'); }
+            }
+            Future<void> run({bool negative = false}) async {
+              setState(() { busy = true; passed = null; log = 'Launching packaged native process...'; });
+              try {
+                final r = await channel.invokeMapMethod<String, dynamic>('probe', {'source': editor.text, 'negative': negative});
+                if (!mounted) return;
+                setState(() {
+                  passed = r?['passed'] == true;
+                  log = '${negative ? 'NEGATIVE TEST' : 'NATIVE PROCESS TEST'}\n'
+                      'Exit code: ${r?['exit']}\n${r?['output']}\n'
+                      '${negative ? '' : 'Expected FNV1A: ${r?['expectedHash']}\n'}'
+                      'Executable: ${r?['executable']}';
+                });
+              } catch (e) {
+                if (mounted) setState(() { passed = false; log = '$e'; });
+              } finally { if (mounted) setState(() => busy = false); }
+            }
+            Future<void> runDart({bool versionOnly = false}) async {
+              setState(() { busy = true; dartBusy = true; passed = null; log = 'Launching packaged Dart VM...'; });
+              try {
+                final r = await channel.invokeMapMethod<String, dynamic>(versionOnly ? 'dartVersion' : 'runDart', {'source': editor.text});
+                if (!mounted) return;
+                setState(() {
+                  passed = r?['exit'] == 0 && r?['reason'] == 'completed' && (!versionOnly || (r?['output'] as String? ?? '').contains('3.12.2'));
+                  log = '${versionOnly ? 'DART VERSION' : 'DART EXECUTION'}\n'
+                      '${r?['output']}\nExit code: ${r?['exit']}\nStatus: ${r?['reason']}\n'
+                      'Elapsed: ${r?['elapsedMs']} ms\nExecutable: ${r?['executable']}';
+                });
+              } catch (e) {
+                if (mounted) setState(() { passed = false; log = '$e'; });
+              } finally { if (mounted) setState(() { busy = false; dartBusy = false; }); }
+            }
+            Future<void> stopDart() async {
+              try { await channel.invokeMethod<void>('stopDart'); }
+              catch (e) { if (mounted) setState(() => log = '$log\nStop error: $e'); }
+            }
+            @override
+            void dispose() { editor.dispose(); super.dispose(); }
+            @override
+            Widget build(BuildContext context) => Scaffold(
+              appBar: AppBar(title: const Text('Pocket Studio | Engine Lab')),
+              body: SafeArea(child: ListView(padding: const EdgeInsets.all(16), children: [
+                Text('PHASE 1B • DART RUNTIME', style: Theme.of(context).textTheme.labelLarge),
+                const SizedBox(height: 8),
+                Card(child: Padding(padding: const EdgeInsets.all(16), child: Text(device))),
+                const SizedBox(height: 12),
+                const Text('Dart source — run locally'),
+                const SizedBox(height: 8),
+                TextField(controller: editor, minLines: 4, maxLines: 8,
+                  autocorrect: false, enableSuggestions: false,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                  decoration: const InputDecoration(border: OutlineInputBorder(), labelText: 'main.dart')),
+                const SizedBox(height: 12),
+                FilledButton.icon(onPressed: busy ? null : () => runDart(), icon: const Icon(Icons.play_arrow), label: const Text('Run Dart')),
+                OutlinedButton(onPressed: busy ? null : () => runDart(versionOnly: true), child: const Text('Check Dart version')),
+                OutlinedButton(onPressed: dartBusy ? stopDart : null, child: const Text('Stop Dart')),
+                const Divider(),
+                FilledButton.icon(onPressed: busy ? null : () => run(), icon: const Icon(Icons.play_arrow), label: const Text('Run native engine')),
+                OutlinedButton(onPressed: busy ? null : () => run(negative: true), child: const Text('Test missing-file error')),
+                if (busy) const LinearProgressIndicator(),
+                const SizedBox(height: 16),
+                Row(children: [const Expanded(child: Text('BUILD ENGINE CONSOLE')), if (passed != null) Text(passed! ? 'PASS' : 'FAIL', style: TextStyle(color: passed! ? Colors.greenAccent : Colors.redAccent, fontWeight: FontWeight.bold))]),
+                const SizedBox(height: 8),
+                Container(padding: const EdgeInsets.all(12), decoration: BoxDecoration(color: Colors.black38, borderRadius: BorderRadius.circular(12)), child: SelectableText(log, style: const TextStyle(fontFamily: 'monospace', fontSize: 12))),
+                TextButton.icon(onPressed: () => Clipboard.setData(ClipboardData(text: '$device\n$log')), icon: const Icon(Icons.copy), label: const Text('Copy diagnostics')),
+                const Text('Experimental VM: run only code you trust. The process shares this app’s permissions and files. No network permission in the release build. Flutter APK compilation is not included yet.'),
+              ])),
+            );
+          }
+          POCKET_SOURCE
+          cat > android/app/src/main/kotlin/com/pocketstudio/pocket_studio/MainActivity.kt <<'POCKET_SOURCE'
+          package com.pocketstudio.pocket_studio
+          
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import java.util.concurrent.Executors
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicReference
+          
+          class MainActivity : FlutterActivity() {
+              private val worker = Executors.newSingleThreadExecutor()
+              private val main = Handler(Looper.getMainLooper())
+              private val dartBusy = AtomicBoolean(false)
+              private val cancelled = AtomicBoolean(false)
+              private val active = AtomicReference<Process?>(null)
+          
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pocketstudio/engine")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "deviceInfo" -> result.success(mapOf(
+                                  "android" to Build.VERSION.RELEASE,
+                                  "api" to Build.VERSION.SDK_INT,
+                                  "abis" to Build.SUPPORTED_ABIS.joinToString(", "),
+                                  "target" to applicationInfo.targetSdkVersion,
+                                  "nativeDir" to applicationInfo.nativeLibraryDir
+                              ))
+                              "probe" -> {
+                                  val source = call.argument<String>("source") ?: ""
+                                  val negative = call.argument<Boolean>("negative") ?: false
+                                  worker.execute {
+                                      try {
+                                          val report = runProbe(source, negative)
+                                          main.post { result.success(report) }
+                                      } catch (e: Exception) {
+                                          main.post { result.error("PROBE_ERROR", e.toString(), null) }
+                                      }
+                                  }
+                              }
+                              "dartVersion", "runDart" -> {
+                                  if (!dartBusy.compareAndSet(false, true)) {
+                                      result.error("BUSY", "Dart process already running", null)
+                                  } else {
+                                      cancelled.set(false)
+                                      val versionOnly = call.method == "dartVersion"
+                                      val source = call.argument<String>("source") ?: ""
+                                      worker.execute {
+                                          try {
+                                              val report = runDart(source, versionOnly)
+                                              main.post { result.success(report) }
+                                          } catch (e: Exception) {
+                                              main.post { result.error("DART_ERROR", e.toString(), null) }
+                                          } finally { dartBusy.set(false) }
+                                      }
+                                  }
+                              }
+                              "stopDart" -> {
+                                  cancelled.set(true)
+                                  active.get()?.destroyForcibly()
+                                  result.success(null)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+          
+              private fun runProbe(source: String, negative: Boolean): Map<String, Any> {
+                  val data = source.toByteArray(Charsets.UTF_8)
+                  require(data.size <= 65536) { "Input exceeds 64 KiB" }
+                  val dir = File(filesDir, "phase0").apply { check(isDirectory || mkdirs()) }
+                  val input = File(dir, "input.txt").apply { writeBytes(data) }
+                  val missing = File(dir, "missing-input.txt")
+                  check(!missing.exists()) { "Negative-test path already exists" }
+                  val executable = File(applicationInfo.nativeLibraryDir, "libpocket_engine.so")
+                  check(executable.isFile) { "Packaged engine not found: $executable" }
+                  check(executable.canExecute()) { "Engine is not executable: $executable" }
+                  val outputFile = File.createTempFile("probe-", ".log", cacheDir)
+                  try {
+                      val process = ProcessBuilder(executable.absolutePath, "--probe",
+                          (if (negative) missing else input).absolutePath)
+                          .directory(dir).redirectErrorStream(true).redirectOutput(outputFile).start()
+                      try {
+                          if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                              process.destroyForcibly()
+                              throw IllegalStateException("Native process timed out")
+                          }
+                          val exit = process.exitValue()
+                          val output = outputFile.inputStream().buffered().use { stream ->
+                              val buffer = ByteArray(4096)
+                              val size = stream.read(buffer)
+                              if (size < 0) "" else String(buffer, 0, size, Charsets.UTF_8)
+                          }
+                          var hash = 0x811c9dc5u
+                          for (byte in data) hash = (hash xor (byte.toInt() and 255).toUInt()) * 16777619u
+                          val expected = hash.toString(16).padStart(8, '0')
+                          val lines = output.lineSequence().toSet()
+                          val pass = if (negative) exit == 3 && output.contains("Input file") else
+                              exit == 0 && "ARCH=arm64" in lines && "BYTES=${data.size}" in lines && "FNV1A=$expected" in lines
+                          return mapOf("passed" to pass, "exit" to exit, "output" to output,
+                              "expectedHash" to expected, "bytes" to data.size,
+                              "executable" to executable.absolutePath)
+                      } finally {
+                          if (process.isAlive) process.destroyForcibly()
+                      }
+                  } finally { outputFile.delete() }
+              }
+          
+              private fun runDart(source: String, versionOnly: Boolean): Map<String, Any> {
+                  val bytes = source.toByteArray(Charsets.UTF_8)
+                  require(bytes.size <= 65536) { "Source exceeds 64 KiB" }
+                  val dir = File(filesDir, "phase1b").apply { check(isDirectory || mkdirs()) }
+                  val input = File(dir, "main.dart")
+                  if (!versionOnly) input.writeBytes(bytes)
+                  val executable = File(applicationInfo.nativeLibraryDir, "libpocket_dartvm.so")
+                  check(executable.isFile && executable.canExecute()) { "Packaged Dart VM not executable: $executable" }
+                  val cmd = listOf(executable.absolutePath, if (versionOnly) "--version" else input.absolutePath)
+                  val outputFile = File.createTempFile("dart-", ".log", cacheDir)
+                  var reason = "completed"
+                  val started = android.os.SystemClock.elapsedRealtime()
+                  try {
+                      val builder = ProcessBuilder(cmd).directory(dir).redirectErrorStream(true).redirectOutput(outputFile)
+                      builder.environment().apply {
+                          put("HOME", dir.absolutePath)
+                          put("TMPDIR", cacheDir.absolutePath)
+                          put("DART_SUPPRESS_ANALYTICS", "true")
+                          remove("DART_VM_OPTIONS")
+                      }
+                      if (cancelled.get()) return mapOf("exit" to -1, "output" to "", "reason" to "stopped", "executable" to executable.absolutePath, "elapsedMs" to 0L)
+                      val process = builder.start()
+                      active.set(process)
+                      try {
+                          process.outputStream.close()
+                          while (true) {
+                              if (cancelled.get()) { reason = "stopped"; break }
+                              if (outputFile.length() > 262144) { reason = "output limit"; break }
+                              if (android.os.SystemClock.elapsedRealtime() - started > 60000) { reason = "timeout"; break }
+                              if (process.waitFor(100, TimeUnit.MILLISECONDS)) break
+                          }
+                          if (process.isAlive) {
+                              process.destroyForcibly()
+                              process.waitFor(2, TimeUnit.SECONDS)
+                          }
+                          val output = outputFile.inputStream().use { stream ->
+                              val buffer = ByteArray(262144)
+                              var count = 0
+                              while (count < buffer.size) {
+                                  val n = stream.read(buffer, count, buffer.size - count)
+                                  if (n <= 0) break
+                                  count += n
+                              }
+                              String(buffer, 0, count, Charsets.UTF_8)
+                          }
+                          if (cancelled.get()) reason = "stopped"
+                          if (outputFile.length() > 262144 && reason == "completed") reason = "output limit"
+                          return mapOf("exit" to (if (process.isAlive) -1 else process.exitValue()),
+                              "output" to output, "reason" to reason,
+                              "elapsedMs" to (android.os.SystemClock.elapsedRealtime() - started),
+                              "executable" to executable.absolutePath)
+                      } finally {
+                          active.compareAndSet(process, null)
+                          if (process.isAlive) process.destroyForcibly()
+                      }
+                  } finally { outputFile.delete() }
+              }
+          
+              override fun onDestroy() {
+                  cancelled.set(true)
+                  active.get()?.destroyForcibly()
+                  worker.shutdownNow()
+                  super.onDestroy()
+              }
+          }
+          POCKET_SOURCE
+          cat > native_engine/engine.cpp <<'POCKET_SOURCE'
+          // Pocket Studio Phase 0: a small, auditable native process probe.
+          #include <cstdio>
+          #include <cstdint>
+          #include <cstring>
+          #include <unistd.h>
+          
+          int main(int argc, char** argv) {
+            if (argc != 3 || std::strcmp(argv[1], "--probe") != 0) {
+              std::fprintf(stderr, "Usage: pocket_engine --probe FILE\n");
+              return 2;
+            }
+            FILE* file = std::fopen(argv[2], "rb");
+            if (!file) { std::perror("Input file"); return 3; }
+            uint32_t hash = 2166136261u;
+            size_t count = 0;
+            int ch;
+            while ((ch = std::fgetc(file)) != EOF) {
+              if (++count > 65536) {
+                std::fclose(file); std::fprintf(stderr, "Input exceeds 64 KiB\n"); return 4;
+              }
+              hash = (hash ^ static_cast<uint32_t>(ch)) * 16777619u;
+            }
+            if (std::ferror(file)) { std::fclose(file); return 5; }
+            std::fclose(file);
+          #if defined(__aarch64__)
+            const char* arch = "arm64";
+          #elif defined(__x86_64__)
+            const char* arch = "x86_64";
+          #else
+            const char* arch = "other";
+          #endif
+            std::printf("ENGINE=Pocket Native Probe 0.1\nARCH=%s\nPID=%ld\nBYTES=%zu\nFNV1A=%08x\n", arch, static_cast<long>(getpid()), count, static_cast<unsigned>(hash));
+            return 0;
+          }
+          POCKET_SOURCE
+          cat > test/widget_test.dart <<'POCKET_SOURCE'
+          import 'package:flutter/material.dart';
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:pocket_studio/main.dart';
+          
+          void main() {
+            testWidgets('Engine lab displays native probe controls', (tester) async {
+              await tester.pumpWidget(const PocketStudio());
+              await tester.pumpAndSettle();
+              expect(find.text('Pocket Studio | Engine Lab'), findsOneWidget);
+              expect(find.text('Run Dart'), findsOneWidget);
+              expect(find.byType(TextField), findsOneWidget);
+              await tester.scrollUntilVisible(find.text('Run native engine'), 200, scrollable: find.byType(Scrollable).first);
+              expect(find.text('Run native engine'), findsOneWidget);
+            });
+          }
+          POCKET_SOURCE
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path('android/app/build.gradle.kts')
+          s = p.read_text()
+          assert 'android {' in s and 'minSdk = flutter.minSdkVersion' in s and 'ndkVersion = flutter.ndkVersion' in s
+          s = s.replace('android {', 'android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n            keepDebugSymbols += "**/libpocket_*.so"\n        }\n    }', 1)
+          s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26').replace('ndkVersion = flutter.ndkVersion', 'ndkVersion = "28.2.13676358"')
+          assert 'applicationId = "com.pocketstudio.pocket_studio"' in s
+          s = s.replace('applicationId = "com.pocketstudio.pocket_studio"', 'applicationId = "com.pocketstudio.pocket_studio.phase1b"')
+          p.write_text(s)
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          s = p.read_text().replace('android:label="pocket_studio"', 'android:label="Pocket Studio 1B"')
+          assert 'android.permission.INTERNET' not in s
+          p.write_text(s)
+          PYCODE
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          clang="$sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          jni=android/app/src/main/jniLibs/arm64-v8a
+          "$clang" --target=aarch64-linux-android26 -std=c++17 -O2 -Wall -Wextra -fPIE -pie -Wl,-z,max-page-size=16384 -static-libstdc++ native_engine/engine.cpp -o "$jni/libpocket_engine.so"
+          cp ../sdk-artifact/dart-sdk/bin/dartvm "$jni/libpocket_dartvm.so"
+          cp ../sdk-artifact/DART-LICENSE.txt android/app/src/main/assets/DART-LICENSE.txt
+          sha256sum "$jni/libpocket_dartvm.so"
+      - name: Analyze, test and build APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd pocket_studio
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build apk --release --target-platform android-arm64
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase1B.apk"
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import hashlib
+          apk = Path('../apk-output/PocketStudio-Phase1B.apk')
+          with ZipFile(apk) as z:
+              for name in ('libpocket_engine.so', 'libpocket_dartvm.so'):
+                  original = Path('android/app/src/main/jniLibs/arm64-v8a') / name
+                  actual = z.read('lib/arm64-v8a/' + name)
+                  assert hashlib.sha256(actual).digest() == hashlib.sha256(original.read_bytes()).digest(), name
+              assert 'assets/DART-LICENSE.txt' in z.namelist()
+          PYCODE
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          "$sdk/build-tools/36.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase1B.apk"
+          "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase1B.apk" | tee "$GITHUB_WORKSPACE/apk-output/permissions.txt"
+          ! grep -F 'android.permission.INTERNET' "$GITHUB_WORKSPACE/apk-output/permissions.txt"
+          cd "$GITHUB_WORKSPACE/apk-output"
+          sha256sum PocketStudio-Phase1B.apk > SHA256SUMS.txt
+      - name: Upload Phase 1B APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PocketStudio-Phase1B-APK
+          path: apk-output/
+          if-no-files-found: error
+          retention-days: 7
