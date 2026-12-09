@@ -1,0 +1,453 @@
+name: Pocket Studio - Phase 3C3 Android Resource Lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-aapt2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PORT_REV: adb1d7acef11a67849b8a6204a824e271c4c1952
+      NDK_VERSION: '27.3.13750724'
+    steps:
+      - name: Prepare official Android NDK and host tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?}}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$manager"
+          if [[ ! -f "$sdk/ndk/$NDK_VERSION/source.properties" ]]; then
+            (set +o pipefail; yes | "$manager" "ndk;$NDK_VERSION")
+          fi
+          echo "ANDROID_NDK=$sdk/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ninja-build cmake protobuf-compiler
+          protoc --version
+          if [[ "$(protoc --version)" != 'libprotoc 3.21.12' ]]; then
+            curl --fail --location --retry 4 --retry-delay 5 --output "$RUNNER_TEMP/protoc.zip" https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-linux-x86_64.zip
+            mkdir -p "$RUNNER_TEMP/protoc"
+            unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+            echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Fetch pinned AOSP source port and submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init aapt2-source
+          cd aapt2-source
+          git remote add origin https://github.com/ReVanced/aapt2.git
+          git fetch --depth 1 origin "$PORT_REV"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$PORT_REV"
+          git -c http.version=HTTP/1.1 submodule update --init --recursive --depth 1 --jobs 4
+          git submodule status --recursive | tee ../source-lock.txt
+          if grep -Eq '^[-+U]' ../source-lock.txt; then
+            echo 'Submodule checkout does not match pinned source' >&2
+            exit 1
+          fi
+          protoc --version | grep -Fx 'libprotoc 3.21.12'
+          bash -e ./patch.sh
+      - name: Cross-compile AAPT2 for Android ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd aapt2-source
+          export PROTOC_PATH="$(command -v protoc)"
+          # Use the source port's own Android NDK build script, not a prebuilt AAPT2.
+          # Bound Ninja parallelism on the hosted runner to reduce memory pressure.
+          export CMAKE_BUILD_PARALLEL_LEVEL=2
+          # The upstream script directly invokes ninja, so bound that invocation too.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('build.sh')
+          s = p.read_text()
+          assert s.count('ninja -C build aapt2') == 1
+          p.write_text(s.replace('ninja -C build aapt2', 'ninja -j 2 -C build aapt2'))
+          PY
+          bash ./build.sh arm64-v8a
+          test -s build/bin/aapt2-arm64-v8a
+      - name: Validate ARM64 ELF and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p aapt2-dist/notices
+          cp aapt2-source/build/bin/aapt2-arm64-v8a aapt2-dist/libpocket_aapt2.so
+          readelf="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$readelf" -h -l -d aapt2-dist/libpocket_aapt2.so | tee aapt2-dist/elf-report.txt
+          grep -q 'AArch64' aapt2-dist/elf-report.txt
+          # The pinned port intentionally builds a self-contained static Bionic tool.
+          # Reject accidental shared-library dependencies or a desktop interpreter.
+          if grep -Eq '\(NEEDED\)|Requesting program interpreter' aapt2-dist/elf-report.txt; then
+            echo 'Unexpected dynamically linked binary' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          data = Path('aapt2-dist/libpocket_aapt2.so').read_bytes()
+          assert data[:6] == b'\x7fELF\x02\x01', 'Expected little-endian ELF64'
+          assert struct.unpack_from('<H', data, 18)[0] == 183, 'Expected AArch64'
+          assert struct.unpack_from('<H', data, 16)[0] in (2, 3), 'Expected executable or PIE'
+          phoff = struct.unpack_from('<Q', data, 32)[0]
+          entsize, count = struct.unpack_from('<HH', data, 54)
+          loads = []
+          for i in range(count):
+              typ, flags, offset, vaddr, paddr, filesz, memsz, align = struct.unpack_from('<IIQQQQQQ', data, phoff+i*entsize)
+              if typ == 1:
+                  loads.append(align)
+                  assert align >= 16384 and (vaddr-offset) % 16384 == 0, 'LOAD not 16 KiB compatible'
+              assert typ != 3, 'Unexpected PT_INTERP'
+          assert loads, 'No PT_LOAD segments'
+          print('ELF64 AArch64; LOAD alignments:', loads)
+          PY
+          cp source-lock.txt aapt2-dist/
+          {
+            echo "Port: https://github.com/ReVanced/aapt2"
+            echo "Port revision: $PORT_REV"
+            echo 'AOSP platform-tools source baseline: 35.0.2'
+            echo "Android NDK: $NDK_VERSION"
+            protoc --version
+            git -C aapt2-source diff --stat
+          } > aapt2-dist/provenance.txt
+          # Preserve license and notice files from source roots and patched code.
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          root = Path('aapt2-source')
+          dest = Path('aapt2-dist/notices')
+          for p in root.rglob('*'):
+              if not p.is_file() or p.is_symlink() or '.git' in p.parts or 'build' in p.relative_to(root).parts:
+                  continue
+              n = p.name.upper()
+              if n in ('NOTICE', 'LICENSE', 'COPYING', 'COPYRIGHT') or n.startswith(('LICENSE.', 'NOTICE.', 'COPYING.')):
+                  out = dest / p.relative_to(root)
+                  out.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(p, out)
+          PY
+          (cd aapt2-dist; sha256sum libpocket_aapt2.so > SHA256SUMS; sha256sum -c SHA256SUMS)
+      - name: Upload native AAPT2 source-build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketStudio-Phase3C3-AAPT2-ARM64
+          path: aapt2-dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  build-resource-lab:
+    needs: build-aapt2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Retrieve verified AAPT2 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: PocketStudio-Phase3C3-AAPT2-ARM64
+          path: aapt2-dist
+      - name: Prepare official Android SDK Platform 36 and host build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd aapt2-dist; sha256sum -c SHA256SUMS)
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?}}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$manager"
+          if [[ ! -s "$sdk/platforms/android-36/android.jar" || ! -x "$sdk/build-tools/36.0.0/aapt2" ]]; then
+            (set +o pipefail; yes | "$manager" 'platforms;android-36' 'build-tools;36.0.0')
+          fi
+          echo "ANDROID_JAR=$sdk/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$sdk/build-tools/36.0.0" >> "$GITHUB_ENV"
+          javac -version
+          test -s "$sdk/platforms/android-36/android.jar"
+          "$sdk/build-tools/36.0.0/aapt2" version
+      - name: Generate independent offline Resource Lab and test fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lab/src/com/pocketstudio/resourcelab lab/assets/probe/res/values lab/assets/probe/res/layout lab/res/values lab/classes lab/dex lab/assets/provenance
+          cat > lab/AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.resourcelab" android:versionCode="1" android:versionName="3C3.1">
+            <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+            <application android:label="Pocket Resource Lab" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false" android:debuggable="false">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          cat > lab/res/values/strings.xml <<'XML'
+          <resources><string name="app_name">Pocket Resource Lab</string></resources>
+          XML
+          cat > lab/assets/probe/AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.resourceprobe">
+            <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+            <application android:label="@string/pocket_message" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+          </manifest>
+          XML
+          cat > lab/assets/probe/res/values/strings.xml <<'XML'
+          <resources><string name="pocket_message">Made on Mobile - Resources</string><color name="pocket_accent">#80CBC4</color></resources>
+          XML
+          cat > lab/assets/probe/res/layout/activity_main.xml <<'XML'
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+            <TextView android:id="@+id/pocket_text" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/pocket_message" android:textColor="@color/pocket_accent" />
+          </LinearLayout>
+          XML
+          # Use the official installed SDK jar for this personal experimental test.
+          cp "$ANDROID_JAR" lab/assets/android-36.jar
+          cp aapt2-dist/{SHA256SUMS,source-lock.txt,elf-report.txt,provenance.txt} lab/assets/provenance/
+          cat > lab/src/com/pocketstudio/resourcelab/MainActivity.java <<'JAVA'
+          package com.pocketstudio.resourcelab;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.os.Build;
+          import android.content.ClipboardManager;
+          import android.content.ClipData;
+          import android.content.Context;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.view.WindowInsets;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.security.MessageDigest;
+          import java.util.*;
+          import java.util.concurrent.TimeUnit;
+          import java.util.zip.ZipFile;
+
+          public final class MainActivity extends Activity {
+              private TextView console, status;
+              private Button version, test;
+              private StringBuilder log;
+              private File work, tool;
+              private static final int MAX_LOG = 128 * 1024;
+
+              @Override public void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().setStatusBarColor(Color.rgb(16,24,23));
+                  getWindow().setNavigationBarColor(Color.rgb(16,24,23));
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.rgb(16,24,23));
+                  root.setOnApplyWindowInsetsListener((v, insets) -> {
+                      android.graphics.Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                      v.setPadding(i.left+dp(16), i.top+dp(12), i.right+dp(16), i.bottom+dp(12));
+                      return insets;
+                  });
+                  root.setPadding(dp(16),dp(12),dp(16),dp(12));
+                  setContentView(root);
+                  TextView title = label("Pocket Studio | Resource Lab", 23, 0xffe0eeeb);
+                  root.addView(title);
+                  root.addView(label("PHASE 3C3 • AAPT2 / SDK 36", 15, 0xff80cbc4));
+                  root.addView(label("Android " + Build.VERSION.RELEASE + " • API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS), 13, 0xffa7b9b6));
+                  version = new Button(this); version.setText("Check AAPT2 version"); root.addView(version);
+                  test = new Button(this); test.setText("Run offline resource test"); root.addView(test);
+                  Button copy = new Button(this); copy.setText("Copy diagnostics"); root.addView(copy);
+                  status = label("READY", 17, 0xff80cbc4); root.addView(status);
+                  ScrollView scroll = new ScrollView(this);
+                  console = label("Airplane mode is supported. Run the version test, then the full resource test. No Internet permission.", 13, 0xffe0eeeb);
+                  console.setTypeface(Typeface.MONOSPACE);
+                  console.setTextIsSelectable(true);
+                  console.setPadding(dp(10),dp(10),dp(10),dp(10));
+                  console.setBackgroundColor(0xff080e0d);
+                  scroll.addView(console);
+                  root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+                  version.setOnClickListener(v -> start(false));
+                  test.setOnClickListener(v -> start(true));
+                  copy.setOnClickListener(v -> {
+                      ClipboardManager cm = (ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
+                      cm.setPrimaryClip(ClipData.newPlainText("Resource Lab diagnostics", console.getText()));
+                      Toast.makeText(this,"Diagnostics copied",Toast.LENGTH_SHORT).show();
+                  });
+              }
+              private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
+              private TextView label(String text, int size, int color) {
+                  TextView t = new TextView(this); t.setText(text); t.setTextSize(size); t.setTextColor(color); return t;
+              }
+              private void start(boolean full) {
+                  version.setEnabled(false); test.setEnabled(false);
+                  status.setText("RUNNING"); status.setTextColor(0xff80cbc4);
+                  console.setText("Preparing native resource compiler...");
+                  new Thread(() -> {
+                      boolean passed = false;
+                      log = new StringBuilder("POCKET RESOURCE LAB 3C3\nAndroid API: " + Build.VERSION.SDK_INT + "\nABI: " + Arrays.toString(Build.SUPPORTED_ABIS) + "\n");
+                      try {
+                          work = Files.createTempDirectory(getCacheDir().toPath(),"aapt2-").toFile();
+                          tool = new File(getApplicationInfo().nativeLibraryDir,"libpocket_aapt2.so");
+                          require(tool.isFile() && tool.canExecute(), "Native executable missing or non-executable");
+                          String hash = sha256(tool);
+                          String expected;
+                          try (InputStream in = getAssets().open("provenance/SHA256SUMS")) {
+                              expected = new String(readLimited(in,4096),StandardCharsets.UTF_8).trim().split("\\s+")[0];
+                          }
+                          require(hash.equals(expected),"AAPT2 binary SHA256 mismatch");
+                          log.append("Executable: ").append(tool).append("\nSHA256: ").append(hash).append("\n");
+                          String ver = run(true,"version");
+                          require(ver.contains("Android Asset Packaging Tool"),"Unexpected AAPT2 version output");
+                          if (full) {
+                              copyAsset("android-36.jar",new File(work,"android.jar"));
+                              copyAsset("probe/AndroidManifest.xml",new File(work,"AndroidManifest.xml"));
+                              copyAsset("probe/res/values/strings.xml",new File(work,"res/values/strings.xml"));
+                              copyAsset("probe/res/layout/activity_main.xml",new File(work,"res/layout/activity_main.xml"));
+                              new File(work,"generated").mkdirs();
+                              log.append("SDK: Android 36\nSDK jar bytes: ").append(new File(work,"android.jar").length()).append("\n");
+                              run(true,"compile","--dir","res","-o","compiled.zip");
+                              try (ZipFile z = new ZipFile(new File(work,"compiled.zip"))) {
+                                  require(z.stream().anyMatch(e -> e.getName().endsWith(".flat")),"No compiled resource files");
+                                  log.append("Compiled entries: ").append(z.size()).append("\n");
+                              }
+                              run(true,"link","-o","resources.apk","-I","android.jar","--manifest","AndroidManifest.xml","--java","generated","compiled.zip");
+                              try (ZipFile z = new ZipFile(new File(work,"resources.apk"))) {
+                                  require(z.getEntry("resources.arsc") != null,"Missing resources.arsc");
+                                  require(z.getEntry("AndroidManifest.xml") != null,"Missing binary manifest");
+                                  require(z.getEntry("res/layout/activity_main.xml") != null,"Missing binary layout");
+                                  require(z.getEntry("classes.dex") == null,"Unexpected DEX in resource-only package");
+                              }
+                              File r = new File(work,"generated/com/pocketstudio/resourceprobe/R.java");
+                              require(r.isFile(),"R.java not generated");
+                              String code = new String(Files.readAllBytes(r.toPath()),StandardCharsets.UTF_8);
+                              require(code.contains("pocket_message") && code.contains("pocket_text") && code.contains("activity_main"),"Missing generated resource IDs");
+                              log.append("R.java generated and verified: ").append(r.length()).append(" bytes\n");
+                              String table = run(true,"dump","resources","resources.apk");
+                              require(table.contains("pocket_message") && table.contains("activity_main"),"Resource table missing expected IDs");
+                              String manifest = run(true,"dump","xmltree","resources.apk","--file","AndroidManifest.xml");
+                              require(manifest.contains("com.pocketstudio.resourceprobe"),"Binary manifest package missing");
+                              File invalid = new File(work,"invalid/values/broken.xml");
+                              invalid.getParentFile().mkdirs();
+                              Files.write(invalid.toPath(),"<resources><string name=\"broken\">".getBytes(StandardCharsets.UTF_8));
+                              run(false,"compile","--dir","invalid","-o","invalid.zip");
+                              log.append("\nMalformed XML correctly rejected.\nPOCKET_AAPT2_PROBE_PASS\n");
+                              log.append("Resource APK bytes: ").append(new File(work,"resources.apk").length()).append("\n");
+                              log.append("Resource-only package is unsigned and has no DEX.\n");
+                          } else {
+                              log.append("\nPOCKET_AAPT2_VERSION_PASS\n");
+                          }
+                          passed = true;
+                      } catch (Exception e) {
+                          log.append("\nFAIL: ").append(e).append("\n");
+                      } finally {
+                          if (work != null) remove(work);
+                      }
+                      final boolean result = passed;
+                      final String report = log.toString();
+                      runOnUiThread(() -> {
+                          if (isFinishing() || isDestroyed()) return;
+                          status.setText(result?"PASS":"FAIL"); status.setTextColor(result?0xff64e6aa:0xffff7373);
+                          console.setText(report); version.setEnabled(true); test.setEnabled(true);
+                      });
+                  },"pocket-aapt2-test").start();
+              }
+              private String run(boolean success, String... args) throws Exception {
+                  List<String> command = new ArrayList<>(); command.add(tool.getAbsolutePath()); Collections.addAll(command,args);
+                  log.append("\n--- AAPT2 ").append(String.join(" ",args)).append(" ---\n");
+                  File out = File.createTempFile("output-",".log",work);
+                  ProcessBuilder pb = new ProcessBuilder(command).directory(work).redirectErrorStream(true).redirectOutput(out);
+                  pb.environment().put("HOME",work.getAbsolutePath()); pb.environment().put("TMPDIR",work.getAbsolutePath());
+                  long start = android.os.SystemClock.elapsedRealtime();
+                  Process p = pb.start();
+                  try {
+                      if (!p.waitFor(90,TimeUnit.SECONDS)) {
+                          p.destroyForcibly(); p.waitFor(5,TimeUnit.SECONDS);
+                          throw new IOException("AAPT2 timed out");
+                      }
+                      String output;
+                      try (InputStream in = new FileInputStream(out)) { output = new String(readLimited(in,MAX_LOG),StandardCharsets.UTF_8); }
+                      log.append(output).append("\nExit code: ").append(p.exitValue()).append("\nElapsed: ").append(android.os.SystemClock.elapsedRealtime()-start).append(" ms\n");
+                      require(success ? p.exitValue()==0 : p.exitValue()>0 && p.exitValue()<128, "Unexpected exit status: " + p.exitValue());
+                      if (!success) require(output.toLowerCase(Locale.ROOT).contains("error"),"Expected XML error diagnostic");
+                      return output;
+                  } finally { if (p.isAlive()) p.destroyForcibly(); out.delete(); }
+              }
+              private void copyAsset(String name, File target) throws IOException {
+                  target.getParentFile().mkdirs();
+                  try (InputStream in = getAssets().open(name); OutputStream out = new FileOutputStream(target)) {
+                      byte[] buf = new byte[65536]; int n; while ((n=in.read(buf))!=-1) out.write(buf,0,n);
+                  }
+              }
+              private static byte[] readLimited(InputStream in, int limit) throws IOException {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream(); byte[] buf = new byte[8192]; int n;
+                  while(out.size()<limit && (n=in.read(buf,0,Math.min(buf.length,limit-out.size())))!=-1) out.write(buf,0,n);
+                  return out.toByteArray();
+              }
+              private static String sha256(File file) throws Exception {
+                  MessageDigest md = MessageDigest.getInstance("SHA-256");
+                  try (InputStream in = new FileInputStream(file)) { byte[] buf = new byte[65536]; int n; while((n=in.read(buf))!=-1) md.update(buf,0,n); }
+                  StringBuilder b = new StringBuilder(); for(byte v:md.digest()) b.append(String.format(Locale.ROOT,"%02x",v&255)); return b.toString();
+              }
+              private static void require(boolean value, String message) throws IOException { if(!value) throw new IOException(message); }
+              private static void remove(File f) { File[] children=f.listFiles(); if(children!=null) for(File child:children) remove(child); f.delete(); }
+          }
+          JAVA
+      - name: Host smoke test of the exact mobile fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p host-probe/generated
+          "$BUILD_TOOLS/aapt2" compile --dir lab/assets/probe/res -o host-probe/compiled.zip
+          "$BUILD_TOOLS/aapt2" link -o host-probe/resources.apk -I "$ANDROID_JAR" --manifest lab/assets/probe/AndroidManifest.xml --java host-probe/generated host-probe/compiled.zip
+          unzip -t host-probe/resources.apk
+          grep -q pocket_message host-probe/generated/com/pocketstudio/resourceprobe/R.java
+          "$BUILD_TOOLS/aapt2" dump resources host-probe/resources.apk | tee host-probe/resources.txt
+          grep -q pocket_message host-probe/resources.txt
+          "$BUILD_TOOLS/aapt2" dump xmltree host-probe/resources.apk --file AndroidManifest.xml | tee host-probe/manifest.txt
+          grep -q com.pocketstudio.resourceprobe host-probe/manifest.txt
+          mkdir -p host-probe/invalid/values
+          printf '<resources><string name="broken">' > host-probe/invalid/values/broken.xml
+          if "$BUILD_TOOLS/aapt2" compile --dir host-probe/invalid -o host-probe/invalid.zip; then echo 'Malformed XML accepted'; exit 1; fi
+      - name: Build and sign independent Resource Lab APK on GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$BUILD_TOOLS/aapt2" compile --dir lab/res -o lab/compiled.zip
+          "$BUILD_TOOLS/aapt2" link -o lab/base.apk -I "$ANDROID_JAR" --manifest lab/AndroidManifest.xml -A lab/assets lab/compiled.zip
+          javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/resourcelab/MainActivity.java
+          mapfile -t classes < <(find lab/classes -name '*.class' -type f | sort)
+          test "${#classes[@]}" -gt 0
+          "$BUILD_TOOLS/d8" --min-api 30 --lib "$ANDROID_JAR" --output lab/dex "${classes[@]}"
+          python3 - <<'PY'
+          from zipfile import ZipFile, ZIP_STORED
+          from pathlib import Path
+          with ZipFile('lab/base.apk','a') as z:
+              assert 'classes.dex' not in z.namelist()
+              assert 'assets/android-36.jar' in z.namelist()
+              z.write('lab/dex/classes.dex','classes.dex',compress_type=ZIP_STORED)
+              z.write('aapt2-dist/libpocket_aapt2.so','lib/arm64-v8a/libpocket_aapt2.so',compress_type=ZIP_STORED)
+          PY
+          "$BUILD_TOOLS/zipalign" -P 16 -f 4 lab/base.apk lab/aligned.apk
+          keytool -genkeypair -keystore lab/test-key.jks -storepass android -keypass android -alias pockettest -dname 'CN=Pocket Studio Resource Lab Test' -keyalg RSA -keysize 2048 -validity 3650 -storetype JKS -noprompt
+          mkdir -p output
+          "$BUILD_TOOLS/apksigner" sign --ks lab/test-key.jks --ks-pass pass:android --key-pass pass:android --out output/PocketStudio-Phase3C3-ResourceLab.apk lab/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs output/PocketStudio-Phase3C3-ResourceLab.apk
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 output/PocketStudio-Phase3C3-ResourceLab.apk
+          "$BUILD_TOOLS/aapt2" dump badging output/PocketStudio-Phase3C3-ResourceLab.apk | tee output/apk-badging.txt
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          import hashlib
+          p = Path('output/PocketStudio-Phase3C3-ResourceLab.apk')
+          with ZipFile(p) as z:
+              assert z.testzip() is None
+              for n in ['classes.dex','AndroidManifest.xml','assets/android-36.jar','lib/arm64-v8a/libpocket_aapt2.so']:
+                  assert n in z.namelist(), n
+              assert hashlib.sha256(z.read('lib/arm64-v8a/libpocket_aapt2.so')).hexdigest() == Path('aapt2-dist/SHA256SUMS').read_text().split()[0]
+          print('APK archive and packaged AAPT2 SHA256 verified')
+          PY
+          cp aapt2-dist/{provenance.txt,source-lock.txt,elf-report.txt} output/
+          cp -r aapt2-dist/notices output/
+          (cd output; sha256sum PocketStudio-Phase3C3-ResourceLab.apk > SHA256SUMS)
+      - name: Upload Phase 3C3 Resource Lab APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketStudio-Phase3C3-ResourceLab-APK
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
