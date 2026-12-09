@@ -552,7 +552,6 @@ jobs:
             }
             Future<void> browsePackages() async {
               if (!saveCurrent() || project == null) return;
-              final p = project!;
               String query = '';
               final names = packageCatalog.keys.where((n) => packageCatalog[n]['source'] == 'hosted').toList()..sort();
               final picked = await showDialog<String>(context: context, builder: (context) => StatefulBuilder(builder: (context, update) => AlertDialog(
