@@ -213,8 +213,10 @@ jobs:
           # Exercise the official solver with the exact relocatable Flutter SDK and seeded cache.
           rm -f pubspec.lock .dart_tool/package_config.json
           FLUTTER_ROOT="$GITHUB_WORKSPACE/compiler-bundle/pub-flutter-sdk" PUB_CACHE="$GITHUB_WORKSPACE/compiler-bundle/pub-cache" \
-            "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/dartaotruntime" "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot" pub get --offline --no-precompile --no-example
+            DART_ROOT="$GITHUB_WORKSPACE/compiler-bundle/pub-flutter-sdk/bin/cache/dart-sdk" \
+            "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/dartaotruntime" "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot" --suppress-analytics pub get --offline --no-precompile --no-example
           test -s pubspec.lock
+          test -s .dart_tool/package_config.json
           bundle="$GITHUB_WORKSPACE/compiler-bundle"
           host_sdk="$RUNNER_TEMP/flutter/bin/cache/dart-sdk"
           "$host_sdk/bin/dart" --version 2>&1 | grep -F "Dart SDK version: 3.12.2"
@@ -252,10 +254,10 @@ jobs:
           s = p.read_text().replace('android {', 'android {\n    packaging {\n        jniLibs { useLegacyPackaging = true }\n    }', 1)
           s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26').replace('ndkVersion = flutter.ndkVersion', 'ndkVersion = "28.2.13676358"')
           assert 'applicationId = "com.pocketstudio.pocket_preview"' in s
-          s = s.replace('applicationId = "com.pocketstudio.pocket_preview"', 'applicationId = "com.pocketstudio.pocket_preview.phase3b2"')
+          s = s.replace('applicationId = "com.pocketstudio.pocket_preview"', 'applicationId = "com.pocketstudio.pocket_preview.phase3b2fix"')
           p.write_text(s)
           p = Path('android/app/src/main/AndroidManifest.xml')
-          p.write_text(p.read_text().replace('android:label="pocket_preview"', 'android:label="Pocket Preview 3B2"'))
+          p.write_text(p.read_text().replace('android:label="pocket_preview"', 'android:label="Pocket Preview 3B2 Fix"'))
           p = Path('android/app/src/debug/AndroidManifest.xml')
           p.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" />')
           PYCODE
@@ -263,7 +265,7 @@ jobs:
           flutter build apk --debug --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-debug.apk "$GITHUB_WORKSPACE/preview-template.apk"
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          "$sdk/build-tools/36.0.0/aapt" dump badging "$GITHUB_WORKSPACE/preview-template.apk" | grep "package: name='com.pocketstudio.pocket_preview.phase3b2'"
+          "$sdk/build-tools/36.0.0/aapt" dump badging "$GITHUB_WORKSPACE/preview-template.apk" | grep "package: name='com.pocketstudio.pocket_preview.phase3b2fix'"
           "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/preview-template.apk" | tee "$RUNNER_TEMP/preview-permissions.txt"
           ! grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/preview-permissions.txt"
           python3 - <<'PYCODE'
@@ -816,7 +818,7 @@ jobs:
             Widget build(BuildContext context) => Scaffold(
               appBar: AppBar(title: const Text('Pocket Studio | Engine Lab')),
               body: SafeArea(child: ListView(padding: const EdgeInsets.all(16), children: [
-                Text('PHASE 3B2 • OFFICIAL PUB', style: Theme.of(context).textTheme.labelLarge),
+                Text('PHASE 3B2 FIX 1 • OFFICIAL PUB', style: Theme.of(context).textTheme.labelLarge),
                 const SizedBox(height: 8),
                 Card(child: Padding(padding: const EdgeInsets.all(16), child: Text(device))),
                 const SizedBox(height: 12),
@@ -1185,7 +1187,13 @@ jobs:
                   val home = File(filesDir, "pub-home").apply { check(isDirectory || mkdirs()) }
                   check(runtime.canExecute() && snapshot.isFile && flutter.isDirectory && pubCache.isDirectory)
                   check(root.usableSpace > 100L * 1024 * 1024) { "Need 100 MiB free for Pub" }
-                  val cmd = mutableListOf(runtime.absolutePath, snapshot.absolutePath, "pub", "get", "--no-precompile", "--no-example")
+                  val dartRoot = File(flutter, "bin/cache/dart-sdk")
+                  check(File(dartRoot, "version").isFile) { "Bundled Dart SDK version file missing" }
+                  val lock = File(root, "pubspec.lock")
+                  val config = File(root, ".dart_tool/package_config.json")
+                  // Keep the existing lock for version selection, but require Pub to recreate its config.
+                  check(!config.exists() || config.delete()) { "Cannot remove stale package configuration" }
+                  val cmd = mutableListOf(runtime.absolutePath, snapshot.absolutePath, "--suppress-analytics", "pub", "get", "--no-precompile", "--no-example")
                   if (offline) cmd.add("--offline")
                   val output = File.createTempFile("pub-", ".log", cacheDir)
                   var process: Process? = null
@@ -1197,6 +1205,7 @@ jobs:
                           put("PUB_CACHE", pubCache.absolutePath)
                           put("PUB_HOSTED_URL", "https://pub.dev")
                           put("FLUTTER_ROOT", flutter.absolutePath)
+                          put("DART_ROOT", dartRoot.absolutePath)
                           put("DART_SUPPRESS_ANALYTICS", "true")
                           remove("DART_VM_OPTIONS")
                       }
@@ -1219,20 +1228,38 @@ jobs:
                           String(buf, 0, n, Charsets.UTF_8)
                       }
                       val exit = running.exitValue()
-                      if (exit != 0) return mapOf("exit" to exit, "output" to log)
-                      val lock = File(root, "pubspec.lock")
-                      val config = File(root, ".dart_tool/package_config.json")
-                      check(lock.isFile && lock.length() in 1L..262144L && config.isFile && config.length() in 1L..1048576L) { "Pub did not produce a valid lock and package config" }
-                      val items = JSONObject(config.readText()).getJSONArray("packages")
-                      for (i in 0 until items.length()) {
-                          val item = items.getJSONObject(i)
-                          val uri = config.toURI().resolve(item.getString("rootUri"))
-                          check(uri.scheme == "file") { "Non-local package URI" }
-                          val path = File(uri).canonicalFile
-                          check(listOf(root, flutter, pubCache).any { path == it.canonicalFile || path.path.startsWith(it.canonicalPath + File.separator) }) { "Package outside approved cache/SDK/project: $path" }
-                          check(path.isDirectory) { "Missing package root: $path" }
+                      val diagnostics = """
+                          |Pocket Pub fix 1
+                          |Native process exit: $exit
+                          |Mode: ${if (offline) "offline" else "online"}
+                          |Project: ${root.absolutePath}
+                          |DART_ROOT: ${dartRoot.absolutePath}
+                          |FLUTTER_ROOT: ${flutter.absolutePath}
+                          |PUB_CACHE: ${pubCache.absolutePath}
+                          |Lock exists: ${lock.isFile}; bytes: ${lock.length()}
+                          |Config exists: ${config.isFile}; bytes: ${config.length()}
+                          |--- Pub stdout/stderr ---
+                          |${if (log.isBlank()) "(no output)" else log}
+                      """.trimMargin()
+                      if (exit != 0) return mapOf("exit" to exit, "output" to diagnostics)
+                      try {
+                          check(lock.isFile && lock.length() in 1L..262144L && config.isFile && config.length() in 1L..1048576L) { "Pub did not produce a valid lock and package config" }
+                          val items = JSONObject(config.readText()).getJSONArray("packages")
+                          check(items.length() > 0) { "Empty package configuration" }
+                          for (i in 0 until items.length()) {
+                              val item = items.getJSONObject(i)
+                              val uri = config.toURI().resolve(item.getString("rootUri"))
+                              check(uri.scheme == "file") { "Non-local package URI" }
+                              val path = File(uri).canonicalFile
+                              check(listOf(root, flutter, pubCache).any { path == it.canonicalFile || path.path.startsWith(it.canonicalPath + File.separator) }) { "Package outside approved cache/SDK/project: $path" }
+                              check(path.isDirectory) { "Missing package root: $path" }
+                          }
+                          return mapOf("exit" to 0, "output" to diagnostics, "lock" to lock.readText())
+                      } catch (e: Exception) {
+                          // Standalone dartdev can report 0 even when its internal command failed.
+                          // Never report PASS without validating the actual output files.
+                          return mapOf("exit" to 1, "output" to "$diagnostics\n--- Pocket validation ---\n${e.message}")
                       }
-                      return mapOf("exit" to 0, "output" to log, "lock" to lock.readText())
                   } finally {
                       if (process != null) {
                           active.compareAndSet(process, null)
@@ -1632,11 +1659,11 @@ jobs:
           s = s.replace('android {', 'android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n            keepDebugSymbols += "**/libpocket_*.so"\n        }\n    }', 1)
           s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26').replace('ndkVersion = flutter.ndkVersion', 'ndkVersion = "28.2.13676358"')
           assert 'applicationId = "com.pocketstudio.pocket_studio"' in s
-          s = s.replace('applicationId = "com.pocketstudio.pocket_studio"', 'applicationId = "com.pocketstudio.pocket_studio.phase3b2"')
+          s = s.replace('applicationId = "com.pocketstudio.pocket_studio"', 'applicationId = "com.pocketstudio.pocket_studio.phase3b2fix"')
           s += '\n dependencies { implementation("com.android.tools.build:apksig:8.9.1") }\n'
           p.write_text(s)
           p = Path('android/app/src/main/AndroidManifest.xml')
-          s = p.read_text().replace('android:label="pocket_studio"', 'android:label="Pocket Studio 3B2"')
+          s = p.read_text().replace('android:label="pocket_studio"', 'android:label="Pocket Studio 3B2 Fix"')
           assert 'android.permission.INTERNET' not in s
           s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
           assert 'android.permission.INTERNET' in s
@@ -1664,12 +1691,12 @@ jobs:
           flutter test
           flutter build apk --release --target-platform android-arm64
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix.apk"
           python3 - <<'PYCODE'
           from pathlib import Path
           from zipfile import ZipFile
           import hashlib
-          apk = Path('../apk-output/PocketStudio-Phase3B2.apk')
+          apk = Path('../apk-output/PocketStudio-Phase3B2-Fix.apk')
           with ZipFile(apk) as z:
               for name in ('libpocket_engine.so', 'libpocket_dartvm.so', 'libpocket_aotruntime.so', 'libpocket_frontend.so', 'libpocket_dartdev.so'):
                   original = Path('android/app/src/main/jniLibs/arm64-v8a') / name
@@ -1680,16 +1707,16 @@ jobs:
               assert hashlib.sha256(z.read('assets/flutter-compiler-inputs.zip')).digest() == hashlib.sha256(Path('android/app/src/main/assets/flutter-compiler-inputs.zip').read_bytes()).digest()
           PYCODE
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          "$sdk/build-tools/36.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2.apk"
-          "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2.apk" | tee "$GITHUB_WORKSPACE/apk-output/permissions.txt"
+          "$sdk/build-tools/36.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix.apk"
+          "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix.apk" | tee "$GITHUB_WORKSPACE/apk-output/permissions.txt"
           grep -F 'android.permission.INTERNET' "$GITHUB_WORKSPACE/apk-output/permissions.txt"
           cd "$GITHUB_WORKSPACE/apk-output"
           cp "$GITHUB_WORKSPACE/catalog.json" ./package-catalog.json
-          sha256sum PocketStudio-Phase3B2.apk > SHA256SUMS.txt
+          sha256sum PocketStudio-Phase3B2-Fix.apk > SHA256SUMS.txt
       - name: Upload Phase 3B2 APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: PocketStudio-Phase3B2-APK
+          name: PocketStudio-Phase3B2-Fix-APK
           path: apk-output/
           if-no-files-found: error
           retention-days: 7
