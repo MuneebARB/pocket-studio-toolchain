@@ -210,13 +210,26 @@ jobs:
           # Bound the packaged cache; no credentials, global executables or logs.
           assert sum(p.stat().st_size for p in root.rglob('*') if p.is_file()) < 400 * 1024 * 1024
           PYCODE
-          # Exercise the official solver with the exact relocatable Flutter SDK and seeded cache.
+          # Reproduce Android's nonstandard executable name/location on Linux.
+          # Dartdev SDK discovery first tries resolvedExecutable, then executable.
+          host_sdk="$RUNNER_TEMP/flutter/bin/cache/dart-sdk"
+          host_native="$RUNNER_TEMP/pocket-host-native"
+          mini_sdk="$GITHUB_WORKSPACE/compiler-bundle/pub-flutter-sdk/bin/cache/dart-sdk"
+          mkdir -p "$host_native" "$mini_sdk/bin/snapshots"
+          cp "$host_sdk/bin/dartaotruntime" "$host_native/libpocket_aotruntime.so"
+          cp "$host_sdk/bin/snapshots/dartdev_aot.dart.snapshot" "$host_native/libpocket_dartdev.so"
+          test ! -e "$host_native/dartdev_aot.dart.snapshot"
+          ln -s "$host_native/libpocket_aotruntime.so" "$mini_sdk/bin/dartaotruntime"
+          ln -s "$host_native/libpocket_dartdev.so" "$mini_sdk/bin/snapshots/dartdev_aot.dart.snapshot"
           rm -f pubspec.lock .dart_tool/package_config.json
           FLUTTER_ROOT="$GITHUB_WORKSPACE/compiler-bundle/pub-flutter-sdk" PUB_CACHE="$GITHUB_WORKSPACE/compiler-bundle/pub-cache" \
-            DART_ROOT="$GITHUB_WORKSPACE/compiler-bundle/pub-flutter-sdk/bin/cache/dart-sdk" \
-            "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/dartaotruntime" "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot" --suppress-analytics pub get --offline --no-precompile --no-example
+            DART_ROOT="$mini_sdk" \
+            "$mini_sdk/bin/dartaotruntime" "$mini_sdk/bin/snapshots/dartdev_aot.dart.snapshot" --suppress-analytics pub get --offline --no-precompile --no-example
           test -s pubspec.lock
           test -s .dart_tool/package_config.json
+          # Never package host executables or host-specific symlinks.
+          rm "$mini_sdk/bin/dartaotruntime" "$mini_sdk/bin/snapshots/dartdev_aot.dart.snapshot"
+          rm -rf "$host_native"
           bundle="$GITHUB_WORKSPACE/compiler-bundle"
           host_sdk="$RUNNER_TEMP/flutter/bin/cache/dart-sdk"
           "$host_sdk/bin/dart" --version 2>&1 | grep -F "Dart SDK version: 3.12.2"
@@ -254,7 +267,7 @@ jobs:
           s = p.read_text().replace('android {', 'android {\n    packaging {\n        jniLibs { useLegacyPackaging = true }\n    }', 1)
           s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26').replace('ndkVersion = flutter.ndkVersion', 'ndkVersion = "28.2.13676358"')
           assert 'applicationId = "com.pocketstudio.pocket_preview"' in s
-          s = s.replace('applicationId = "com.pocketstudio.pocket_preview"', 'applicationId = "com.pocketstudio.pocket_preview.phase3b2fix"')
+          s = s.replace('applicationId = "com.pocketstudio.pocket_preview"', 'applicationId = "com.pocketstudio.pocket_preview.phase3b2fix2"')
           p.write_text(s)
           p = Path('android/app/src/main/AndroidManifest.xml')
           p.write_text(p.read_text().replace('android:label="pocket_preview"', 'android:label="Pocket Preview 3B2 Fix"'))
@@ -265,7 +278,7 @@ jobs:
           flutter build apk --debug --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-debug.apk "$GITHUB_WORKSPACE/preview-template.apk"
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          "$sdk/build-tools/36.0.0/aapt" dump badging "$GITHUB_WORKSPACE/preview-template.apk" | grep "package: name='com.pocketstudio.pocket_preview.phase3b2fix'"
+          "$sdk/build-tools/36.0.0/aapt" dump badging "$GITHUB_WORKSPACE/preview-template.apk" | grep "package: name='com.pocketstudio.pocket_preview.phase3b2fix2'"
           "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/preview-template.apk" | tee "$RUNNER_TEMP/preview-permissions.txt"
           ! grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/preview-permissions.txt"
           python3 - <<'PYCODE'
@@ -818,7 +831,7 @@ jobs:
             Widget build(BuildContext context) => Scaffold(
               appBar: AppBar(title: const Text('Pocket Studio | Engine Lab')),
               body: SafeArea(child: ListView(padding: const EdgeInsets.all(16), children: [
-                Text('PHASE 3B2 FIX 1 • OFFICIAL PUB', style: Theme.of(context).textTheme.labelLarge),
+                Text('PHASE 3B2 FIX 2 • OFFICIAL PUB', style: Theme.of(context).textTheme.labelLarge),
                 const SizedBox(height: 8),
                 Card(child: Padding(padding: const EdgeInsets.all(16), child: Text(device))),
                 const SizedBox(height: 12),
@@ -1193,7 +1206,26 @@ jobs:
                   val config = File(root, ".dart_tool/package_config.json")
                   // Keep the existing lock for version selection, but require Pub to recreate its config.
                   check(!config.exists() || config.delete()) { "Cannot remove stale package configuration" }
-                  val cmd = mutableListOf(runtime.absolutePath, snapshot.absolutePath, "--suppress-analytics", "pub", "get", "--no-precompile", "--no-example")
+                  // Dartdev's dart2native SDK discovery ignores DART_ROOT. It checks
+                  // resolvedExecutable and then executable (argv[0]) for the SDK layout.
+                  // Keep all executable bytes in Android's installed native library dir.
+                  // Only create aliases inside private files; never copy/chmod executable code.
+                  val sdkBin = File(dartRoot, "bin").apply { check(isDirectory || mkdirs()) }
+                  val snapshots = File(sdkBin, "snapshots").apply { check(isDirectory || mkdirs()) }
+                  fun alias(link: File, target: File) {
+                      try {
+                          android.system.Os.unlink(link.absolutePath)
+                      } catch (e: android.system.ErrnoException) {
+                          if (e.errno != android.system.OsConstants.ENOENT) throw e
+                      }
+                      android.system.Os.symlink(target.absolutePath, link.absolutePath)
+                      check(link.canonicalFile == target.canonicalFile && link.isFile) { "SDK alias invalid: $link" }
+                  }
+                  val runtimeAlias = File(sdkBin, "dartaotruntime")
+                  val snapshotAlias = File(snapshots, "dartdev_aot.dart.snapshot")
+                  alias(runtimeAlias, runtime)
+                  alias(snapshotAlias, snapshot)
+                  val cmd = mutableListOf(runtimeAlias.absolutePath, snapshotAlias.absolutePath, "--suppress-analytics", "pub", "get", "--no-precompile", "--no-example")
                   if (offline) cmd.add("--offline")
                   val output = File.createTempFile("pub-", ".log", cacheDir)
                   var process: Process? = null
@@ -1229,11 +1261,14 @@ jobs:
                       }
                       val exit = running.exitValue()
                       val diagnostics = """
-                          |Pocket Pub fix 1
+                          |Pocket Pub fix 2
                           |Native process exit: $exit
                           |Mode: ${if (offline) "offline" else "online"}
                           |Project: ${root.absolutePath}
                           |DART_ROOT: ${dartRoot.absolutePath}
+                          |Runtime alias: ${runtimeAlias.absolutePath}
+                          |Snapshot alias: ${snapshotAlias.absolutePath}
+                          |Runtime target: ${runtimeAlias.canonicalPath}
                           |FLUTTER_ROOT: ${flutter.absolutePath}
                           |PUB_CACHE: ${pubCache.absolutePath}
                           |Lock exists: ${lock.isFile}; bytes: ${lock.length()}
@@ -1659,11 +1694,11 @@ jobs:
           s = s.replace('android {', 'android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n            keepDebugSymbols += "**/libpocket_*.so"\n        }\n    }', 1)
           s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26').replace('ndkVersion = flutter.ndkVersion', 'ndkVersion = "28.2.13676358"')
           assert 'applicationId = "com.pocketstudio.pocket_studio"' in s
-          s = s.replace('applicationId = "com.pocketstudio.pocket_studio"', 'applicationId = "com.pocketstudio.pocket_studio.phase3b2fix"')
+          s = s.replace('applicationId = "com.pocketstudio.pocket_studio"', 'applicationId = "com.pocketstudio.pocket_studio.phase3b2fix2"')
           s += '\n dependencies { implementation("com.android.tools.build:apksig:8.9.1") }\n'
           p.write_text(s)
           p = Path('android/app/src/main/AndroidManifest.xml')
-          s = p.read_text().replace('android:label="pocket_studio"', 'android:label="Pocket Studio 3B2 Fix"')
+          s = p.read_text().replace('android:label="pocket_studio"', 'android:label="Pocket Studio 3B2 Fix 2"')
           assert 'android.permission.INTERNET' not in s
           s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
           assert 'android.permission.INTERNET' in s
@@ -1691,12 +1726,12 @@ jobs:
           flutter test
           flutter build apk --release --target-platform android-arm64
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix2.apk"
           python3 - <<'PYCODE'
           from pathlib import Path
           from zipfile import ZipFile
           import hashlib
-          apk = Path('../apk-output/PocketStudio-Phase3B2-Fix.apk')
+          apk = Path('../apk-output/PocketStudio-Phase3B2-Fix2.apk')
           with ZipFile(apk) as z:
               for name in ('libpocket_engine.so', 'libpocket_dartvm.so', 'libpocket_aotruntime.so', 'libpocket_frontend.so', 'libpocket_dartdev.so'):
                   original = Path('android/app/src/main/jniLibs/arm64-v8a') / name
@@ -1707,16 +1742,16 @@ jobs:
               assert hashlib.sha256(z.read('assets/flutter-compiler-inputs.zip')).digest() == hashlib.sha256(Path('android/app/src/main/assets/flutter-compiler-inputs.zip').read_bytes()).digest()
           PYCODE
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          "$sdk/build-tools/36.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix.apk"
-          "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix.apk" | tee "$GITHUB_WORKSPACE/apk-output/permissions.txt"
+          "$sdk/build-tools/36.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix2.apk"
+          "$sdk/build-tools/36.0.0/aapt" dump permissions "$GITHUB_WORKSPACE/apk-output/PocketStudio-Phase3B2-Fix2.apk" | tee "$GITHUB_WORKSPACE/apk-output/permissions.txt"
           grep -F 'android.permission.INTERNET' "$GITHUB_WORKSPACE/apk-output/permissions.txt"
           cd "$GITHUB_WORKSPACE/apk-output"
           cp "$GITHUB_WORKSPACE/catalog.json" ./package-catalog.json
-          sha256sum PocketStudio-Phase3B2-Fix.apk > SHA256SUMS.txt
+          sha256sum PocketStudio-Phase3B2-Fix2.apk > SHA256SUMS.txt
       - name: Upload Phase 3B2 APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: PocketStudio-Phase3B2-Fix-APK
+          name: PocketStudio-Phase3B2-Fix2-APK
           path: apk-output/
           if-no-files-found: error
           retention-days: 7
