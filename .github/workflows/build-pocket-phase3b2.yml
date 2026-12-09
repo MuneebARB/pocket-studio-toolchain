@@ -1213,11 +1213,7 @@ jobs:
                   val sdkBin = File(dartRoot, "bin").apply { check(isDirectory || mkdirs()) }
                   val snapshots = File(sdkBin, "snapshots").apply { check(isDirectory || mkdirs()) }
                   fun alias(link: File, target: File) {
-                      try {
-                          android.system.Os.unlink(link.absolutePath)
-                      } catch (e: android.system.ErrnoException) {
-                          if (e.errno != android.system.OsConstants.ENOENT) throw e
-                      }
+                      java.nio.file.Files.deleteIfExists(link.toPath())
                       android.system.Os.symlink(target.absolutePath, link.absolutePath)
                       check(link.canonicalFile == target.canonicalFile && link.isFile) { "SDK alias invalid: $link" }
                   }
