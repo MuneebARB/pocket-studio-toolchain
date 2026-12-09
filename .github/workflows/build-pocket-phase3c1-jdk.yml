@@ -92,6 +92,26 @@ jobs:
           # This pinned port applies its Android patches then builds OpenJDK images.
           # The original all-in-one driver is intentionally NOT run: it clones moving
           # revisions and its final packaging step fetches an external ELF cleaner.
+          # The pinned Android port already omits libjsound from TARGETS,
+          # but leaves the Linux ALSA configure requirement enabled.
+          # Apply the matching configure fix AFTER its git reset/patch steps.
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          p = Path('6_buildjdk.sh')
+          s = p.read_text()
+          # Use the actual newline after the shell continuation character.
+          marker = 'bash ./configure ' + chr(92) + chr(10)
+          assert s.count(marker) == 1, 'Unexpected pinned build script layout'
+          patch = r"""# Pocket Studio: no desktop ALSA for Android headless toolchain.
+          grep -Eq '^[[:space:]]*# TARGETS \+= \$\(BUILD_LIBJSOUND\)' make/modules/java.desktop/Lib.gmk
+          test "$(grep -c 'NEEDS_LIB_ALSA=true' make/autoconf/libraries.m4)" -eq 1
+          sed -i 's/NEEDS_LIB_ALSA=true/NEEDS_LIB_ALSA=false/' make/autoconf/libraries.m4
+          grep -n 'NEEDS_LIB_ALSA=' make/autoconf/libraries.m4
+          """
+          # The upstream script uses set -e: guard failures stop the build.
+          p.write_text(s.replace(marker, patch + marker, 1))
+          PYFIX
+          bash -n 6_buildjdk.sh
           bash 6_buildjdk.sh
           git -C openjdk-21 diff --binary HEAD > "$GITHUB_WORKSPACE/output/applied-android-patches.diff"
           image="openjdk-21/build/linux-aarch64-server-release/images/jdk"
