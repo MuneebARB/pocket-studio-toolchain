@@ -1,0 +1,187 @@
+name: Pocket Studio - Phase 3C1 Android ARM64 JDK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-jdk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      PORT_REV: f3936fba6fcf14f45202c5dd8d2d8179dde051b2
+      JDK_REV: 060c4f7589e7f13febd402f4dac3320f4c032b08
+      TARGET_VERSION: '21'
+      TARGET: aarch64-linux-android
+      TARGET_JDK: aarch64
+      BUILD_IOS: '0'
+      BUILD_FREETYPE_VERSION: '2.10.0'
+      JVM_VARIANTS: server
+      JDK_DEBUG_LEVEL: release
+      NDK_PACKAGE: '27.1.12297006'
+    steps:
+      - name: Prepare build host (official Android NDK and host JDK)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h .
+          free -h
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf \
+            automake libtool pkg-config cmake zip unzip xz-utils wget curl git \
+            libx11-dev libxext-dev libxrender-dev libxrandr-dev libxtst-dev \
+            libxt-dev libxi-dev libfontconfig1-dev libcups2-dev libasound2-dev \
+            libfreetype6-dev libffi-dev file binutils
+          test -x "$JAVA_HOME_21_X64/bin/javac"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          "$JAVA_HOME_21_X64/bin/java" -version
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK missing}}"
+          ndk="$sdk/ndk/$NDK_PACKAGE"
+          if [[ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_PACKAGE"
+          fi
+          grep -E '^Pkg.Revision' "$ndk/source.properties"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: Fetch pinned OpenJDK and Android port sources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git init port
+          git -C port remote add origin https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch.git
+          git -C port fetch --depth 1 origin "$PORT_REV"
+          git -C port checkout --detach FETCH_HEAD
+          test "$(git -C port rev-parse HEAD)" = "$PORT_REV"
+          git init port/openjdk-21
+          git -C port/openjdk-21 remote add origin https://github.com/openjdk/jdk21u.git
+          git -C port/openjdk-21 fetch --depth 1 origin "$JDK_REV"
+          git -C port/openjdk-21 checkout --detach FETCH_HEAD
+          test "$(git -C port/openjdk-21 rev-parse HEAD)" = "$JDK_REV"
+          # Never download a precompiled Android JDK. Only the host JDK is used to bootstrap.
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          git -C port archive --format=tar.gz -o "$GITHUB_WORKSPACE/output/android-port-source.tar.gz" HEAD
+          git -C port/openjdk-21 archive --format=tar.gz -o "$GITHUB_WORKSPACE/output/openjdk-upstream-source.tar.gz" HEAD
+      - name: Prepare versioned native library sources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd port
+          source setdevkitpath.sh
+          cp devkit.info.arm64 "$TOOLCHAIN/devkit.info"
+          # Use the port's original versioned source dependencies, not binary packages.
+          curl --fail --show-error --location --retry 3 --connect-timeout 30 --max-time 600 \
+            "https://downloads.sourceforge.net/project/freetype/freetype2/$BUILD_FREETYPE_VERSION/freetype-$BUILD_FREETYPE_VERSION.tar.gz" \
+            -o "freetype-$BUILD_FREETYPE_VERSION.tar.gz"
+          curl --fail --show-error --location --retry 3 --connect-timeout 30 --max-time 600 \
+            https://github.com/apple/cups/releases/download/v2.2.4/cups-2.2.4-source.tar.gz \
+            -o cups-2.2.4-source.tar.gz
+          sha256sum "freetype-$BUILD_FREETYPE_VERSION.tar.gz" cups-2.2.4-source.tar.gz \
+            | tee "$GITHUB_WORKSPACE/output/dependency-source-hashes.txt"
+          cp "freetype-$BUILD_FREETYPE_VERSION.tar.gz" cups-2.2.4-source.tar.gz "$GITHUB_WORKSPACE/output/"
+          tar -xf "freetype-$BUILD_FREETYPE_VERSION.tar.gz"
+          tar -xf cups-2.2.4-source.tar.gz
+          bash 4_buildlibs.sh
+      - name: Cross-compile OpenJDK for Android ARM64
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd port
+          export AUTOCONF_EXTRA_ARGS="--with-boot-jdk=$JAVA_HOME"
+          # This pinned port applies its Android patches then builds OpenJDK images.
+          # The original all-in-one driver is intentionally NOT run: it clones moving
+          # revisions and its final packaging step fetches an external ELF cleaner.
+          bash 6_buildjdk.sh
+          git -C openjdk-21 diff --binary HEAD > "$GITHUB_WORKSPACE/output/applied-android-patches.diff"
+          image="openjdk-21/build/linux-aarch64-server-release/images/jdk"
+          test -f "$image/lib/server/libjvm.so"
+          test -f "$image/lib/modules"
+          test -f "$image/bin/java"
+          test -f "$image/bin/javac"
+          test -f "$image/jmods/jdk.compiler.jmod"
+          cp -L "freetype-$BUILD_FREETYPE_VERSION/build_android-arm64/lib/libfreetype.so" "$image/lib/libfreetype.so"
+          # Retain full JDK modules, tools and legal notices for future javac/Gradle tests.
+          echo "JDK_IMAGE=$PWD/$image" >> "$GITHUB_ENV"
+      - name: Validate target ELF and prepare offline Java test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          out="$GITHUB_WORKSPACE/output"
+          {
+            echo "Pocket Studio experimental source build"
+            echo "OpenJDK source: https://github.com/openjdk/jdk21u/tree/$JDK_REV"
+            echo "Android port source: https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/tree/$PORT_REV"
+            echo "NDK package: $NDK_PACKAGE"
+            echo "Target: $TARGET"
+            cat "$JDK_IMAGE/release"
+            for f in bin/java bin/javac lib/server/libjvm.so lib/libjava.so lib/libjli.so; do
+              echo "--- $f ---"
+              file "$JDK_IMAGE/$f"
+              readelf -h "$JDK_IMAGE/$f" | grep -E 'Machine:.*AArch64'
+              readelf -d "$JDK_IMAGE/$f"
+              if readelf -d "$JDK_IMAGE/$f" | grep -E 'Shared library: \[(libc\.so\.6|libpthread\.so\.0|ld-linux-aarch64\.so\.1)\]'; then
+                echo "Unexpected desktop Linux dependency"
+                exit 1
+              fi
+              readelf -lW "$JDK_IMAGE/$f" | grep -E 'LOAD|Requesting program interpreter'
+            done
+            readelf -l "$JDK_IMAGE/bin/java" | grep -F '/system/bin/linker64'
+            echo 'ELF checks passed; Android execution is NOT tested by CI.'
+          } | tee "$out/build-info.txt"
+          mkdir -p "$RUNNER_TEMP/java-smoke"
+          cd "$RUNNER_TEMP/java-smoke"
+          cat > PocketJavaProbe.java <<'JAVA'
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.HexFormat;
+          public final class PocketJavaProbe {
+              public static void main(String[] args) throws Exception {
+                  int total = 0;
+                  for (int i = 1; i <= 100; i++) total += i;
+                  if (total != 5050) throw new AssertionError(total);
+                  String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                      .digest("abc".getBytes(StandardCharsets.UTF_8)));
+                  if (!hash.equals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+                      throw new AssertionError(hash);
+                  System.out.println("JAVA_VERSION=" + System.getProperty("java.version"));
+                  System.out.println("OS_ARCH=" + System.getProperty("os.arch"));
+                  System.out.println("VM=" + System.getProperty("java.vm.name"));
+                  System.out.println("SUM=" + total);
+                  System.out.println("SHA256=" + hash);
+                  System.out.println("POCKET_JAVA_PROBE_PASS");
+              }
+          }
+          JAVA
+          javac --release 17 PocketJavaProbe.java
+          java -cp . PocketJavaProbe | tee "$out/host-probe.txt"
+          grep -Fx POCKET_JAVA_PROBE_PASS "$out/host-probe.txt"
+          jar --create --file "$out/PocketJavaProbe.jar" --main-class PocketJavaProbe PocketJavaProbe.class
+          cp PocketJavaProbe.java "$out/"
+      - name: Package Android JDK and source provenance
+        shell: bash
+        run: |
+          set -euxo pipefail
+          out="$GITHUB_WORKSPACE/output"
+          # Keep the original layout and symbolic links. Do not put executable
+          # files in writable Android app storage and try to execute them later.
+          tar -C "$(dirname "$JDK_IMAGE")" -cf - "$(basename "$JDK_IMAGE")" \
+            | xz -T2 -3 > "$out/pocket-openjdk21-android-arm64.tar.xz"
+          xz -t "$out/pocket-openjdk21-android-arm64.tar.xz"
+          tar -tJf "$out/pocket-openjdk21-android-arm64.tar.xz" > "$RUNNER_TEMP/jdk-files.txt"
+          grep -Fx jdk/bin/java "$RUNNER_TEMP/jdk-files.txt"
+          grep -Fx jdk/lib/modules "$RUNNER_TEMP/jdk-files.txt"
+          grep -Fx jdk/lib/server/libjvm.so "$RUNNER_TEMP/jdk-files.txt"
+          cd "$out"
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.tmp
+          mv SHA256SUMS.tmp SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          du -h ./*
+      - name: Upload experimental Android ARM64 JDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketStudio-Phase3C1-Android-ARM64-JDK
+          path: output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
