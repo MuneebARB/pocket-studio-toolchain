@@ -1,0 +1,287 @@
+name: Pocket Studio - Phase 3C4 DEX Lab
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build-dex-lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - name: Retrieve previously tested Java runtime
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16338139148/zip" -o java.zip
+        echo '631424045331a0e46d3817d70c02e1b6d00a19bc949b608587dd564c747af428  java.zip' | sha256sum -c -
+        mkdir -p lab/assets lab/native lab/src/com/pocketstudio/dexlab lab/res/values lab/classes lab/dex output reports
+        python3 - <<'PYCODE'
+        from zipfile import ZipFile
+        from pathlib import Path
+        import hashlib, io, re
+        with ZipFile('java.zip') as outer:
+            names=[n for n in outer.namelist() if n.endswith('/PocketStudio-Phase3C1B.apk') or n=='PocketStudio-Phase3C1B.apk']
+            assert len(names)==1,names
+            raw=outer.read(names[0]); Path('reports/java-apk-sha256.txt').write_text(hashlib.sha256(raw).hexdigest()+'\n')
+            with ZipFile(io.BytesIO(raw)) as apk:
+                for name in ('pocket-java-runtime.zip','pocket-java-links.txt','pocket-java-native-sha256.txt'):
+                    Path('lab/assets',name).write_bytes(apk.read('assets/'+name))
+                for line in Path('lab/assets/pocket-java-native-sha256.txt').read_text().splitlines():
+                    digest,name=line.split('  ',1)
+                    assert re.fullmatch(r'lib[A-Za-z0-9_.+-]+\.so',name)
+                    data=apk.read('lib/arm64-v8a/'+name)
+                    assert hashlib.sha256(data).hexdigest()==digest,name
+                    assert data[:4]==b'\x7fELF' and int.from_bytes(data[18:20],'little')==183,name
+                    Path('lab/native',name).write_bytes(data)
+                assert Path('lab/native/libpocket_java.so').is_file()
+                assert Path('lab/native/libjvm.so').is_file()
+        print('Previously tested JDK extracted and verified')
+        PYCODE
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Prepare official Android SDK 36 and D8 R8
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+        "$sdk/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+        bt="$sdk/build-tools/36.0.0"
+        cp "$sdk/platforms/android-36/android.jar" lab/assets/android.jar
+        cp "$bt/lib/d8.jar" lab/assets/d8.jar
+        # Verify both entry points before packaging; no unverified mirror fallback.
+        java -cp lab/assets/d8.jar com.android.tools.r8.D8 --version | tee reports/d8-version.txt
+        java -cp lab/assets/d8.jar com.android.tools.r8.R8 --version | tee reports/r8-version.txt
+        (cd lab/assets; sha256sum android.jar d8.jar > dex-sha256.txt)
+        cp lab/assets/dex-sha256.txt reports/
+        if test -f "$bt/NOTICE.txt"; then cp "$bt/NOTICE.txt" reports/android-build-tools-notice.txt; fi
+        printf 'BUILD_TOOLS=%s\nANDROID_JAR=%s\n' "$bt" "$sdk/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+    - name: Generate standalone offline DEX Lab
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > lab/src/com/pocketstudio/dexlab/MainActivity.java <<'JAVA'
+        package com.pocketstudio.dexlab;
+
+        import android.app.Activity;
+        import android.os.Bundle;
+        import android.os.Build;
+        import android.os.SystemClock;
+        import android.content.ClipboardManager;
+        import android.content.ClipData;
+        import android.graphics.Color;
+        import android.widget.*;
+        import android.system.Os;
+        import dalvik.system.InMemoryDexClassLoader;
+        import java.io.*;
+        import java.nio.ByteBuffer;
+        import java.nio.ByteOrder;
+        import java.nio.file.Files;
+        import java.security.MessageDigest;
+        import java.util.*;
+        import java.util.concurrent.TimeUnit;
+        import java.util.zip.*;
+
+        public class MainActivity extends Activity {
+            private TextView console, status;
+            private Button versions, probe;
+            private String last = "Ready. Run version check, then offline DEX test.";
+            private final StringBuilder log = new StringBuilder();
+            private File home, nativeDir, work, launcher;
+            @Override public void onCreate(Bundle state) {
+                super.onCreate(state);
+                LinearLayout root = new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24); root.setBackgroundColor(0xff101817);
+                TextView title = new TextView(this); title.setText("Pocket Studio | DEX Lab"); title.setTextSize(26); title.setTextColor(Color.WHITE); root.addView(title);
+                TextView sub = new TextView(this); sub.setText("PHASE 3C4 • D8 / R8 / SDK 36\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
+                versions = new Button(this); versions.setText("Check D8 / R8 versions"); root.addView(versions);
+                probe = new Button(this); probe.setText("Run offline DEX test"); root.addView(probe);
+                Button copy = new Button(this); copy.setText("Copy diagnostics"); root.addView(copy);
+                status = new TextView(this); status.setTextSize(20); status.setTextColor(0xff80cbc4); root.addView(status);
+                ScrollView sc = new ScrollView(this); console = new TextView(this); console.setTextColor(Color.WHITE); console.setTextSize(13); console.setTypeface(android.graphics.Typeface.MONOSPACE); console.setPadding(12,12,12,12); console.setBackgroundColor(0xff090f0e); console.setTextIsSelectable(true); console.setText(last); sc.addView(console); root.addView(sc,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root);
+                versions.setOnClickListener(v -> start(false)); probe.setOnClickListener(v -> start(true));
+                copy.setOnClickListener(v -> ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("DEX diagnostics",last)));
+            }
+            private void start(boolean full) {
+                versions.setEnabled(false); probe.setEnabled(false); status.setText("RUNNING"); console.setText("Preparing JDK and running local tools...");
+                new Thread(() -> {
+                    boolean pass=false; log.setLength(0);
+                    log.append("POCKET DEX LAB 3C4\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
+                    try { prepare(); test(full); pass=true; } catch (Throwable e) { log.append("\nFAIL: ").append(e).append('\n'); }
+                    final boolean ok=pass; final String report=log.toString();
+                    runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?"PASS":"FAIL"); status.setTextColor(ok?0xff69dfa4:0xffef7777); versions.setEnabled(true); probe.setEnabled(true); });
+                },"dex-probe").start();
+            }
+            private void prepare() throws Exception {
+                home=new File(getFilesDir(),"pocket-jdk-3c1b"); nativeDir=new File(getApplicationInfo().nativeLibraryDir); launcher=new File(nativeDir,"libpocket_java.so");
+                File marker=new File(home,".ready");
+                if (!marker.isFile()) {
+                    require(getFilesDir().getUsableSpace()>500L*1024*1024,"Need 500 MiB free for test runtime");
+                    remove(home); require(home.mkdirs(),"Cannot create JDK directory");
+                    String prefix=home.getCanonicalPath()+File.separator; long total=0; int count=0;
+                    try (ZipInputStream zip=new ZipInputStream(getAssets().open("pocket-java-runtime.zip"))) {
+                        for (ZipEntry e; (e=zip.getNextEntry())!=null;) {
+                            File dst=new File(home,e.getName()); require(dst.getCanonicalPath().startsWith(prefix),"Invalid JDK entry"); require(++count<=12000,"Too many JDK entries");
+                            if(e.isDirectory()) dst.mkdirs(); else { dst.getParentFile().mkdirs(); try(OutputStream o=new FileOutputStream(dst)){ byte[] b=new byte[65536]; int n; while((n=zip.read(b))!=-1){total+=n;require(total<=420L*1024*1024,"JDK extraction limit");o.write(b,0,n);} } }
+                            zip.closeEntry();
+                        }
+                    }
+                    require(new File(home,"lib/modules").isFile(),"Missing runtime modules"); write(marker,"3c4\n");
+                }
+                // Recreate aliases pointing exclusively to installed native files.
+                for(String line:assetText("pocket-java-native-sha256.txt").split("\n")){
+                    if(line.trim().isEmpty())continue; String[] f=line.split("  ",2); require(f.length==2 && f[1].matches("lib[A-Za-z0-9_.+-]+[.]so"),"Invalid native hash entry");
+                    require(hash(new File(nativeDir,f[1])).equals(f[0]),"Native hash mismatch: "+f[1]);
+                }
+                for(String line:assetText("pocket-java-links.txt").split("\n")){
+                    if(line.trim().isEmpty())continue; String[] f=line.split("\t",-1);
+                    require(f.length==2 && f[0].matches("(bin|lib)(/[A-Za-z0-9_.+-]+)+") && f[1].matches("lib[A-Za-z0-9_.+-]+[.]so"),"Invalid JDK alias");
+                    for(String x:f[0].split("/"))require(!x.equals(".")&&!x.equals(".."),"Invalid alias path");
+                    File target=new File(nativeDir,f[1]), alias=new File(home,f[0]); require(target.isFile(),"Missing "+target); alias.getParentFile().mkdirs(); Files.deleteIfExists(alias.toPath()); Os.symlink(target.getAbsolutePath(),alias.getAbsolutePath());
+                }
+                require(launcher.canExecute() && new File(home,"lib/server/libjvm.so").isFile(),"Java runtime missing");
+                work=new File(getFilesDir(),"dex-probe-work"); remove(work); require(work.mkdirs(),"Cannot create work directory"); new File(work,"tmp").mkdirs();
+                for(String name:new String[]{"android.jar","d8.jar","DexProbe.java","keep.pro"})copyAsset(name,new File(work,name));
+                for(String line:assetText("dex-sha256.txt").split("\n")){
+                    if(line.trim().isEmpty())continue;String[] f=line.split("  ",2);require(f.length==2 && (f[1].equals("android.jar")||f[1].equals("d8.jar")),"Invalid tool hash entry"); require(hash(new File(work,f[1])).equals(f[0]),"Tool hash mismatch");
+                }
+                log.append("JDK and tool hashes verified\n");
+            }
+            private void test(boolean full) throws Exception {
+                run("JAVA VERSION", "-version");
+                String d8=run("D8 VERSION","-cp",file("d8.jar"),"com.android.tools.r8.D8","--version"); require(d8.contains("D8"),"Unexpected D8 version output");
+                String r8=run("R8 VERSION","-cp",file("d8.jar"),"com.android.tools.r8.R8","--version"); require(r8.contains("R8"),"Unexpected R8 version output");
+                if(!full){log.append("POCKET_DEX_VERSION_PASS\n");return;}
+                for(String n:new String[]{"classes","d8","r8"})require(new File(work,n).mkdirs(),"Cannot create "+n);
+                run("JAVAC --release 8","-m","jdk.compiler/com.sun.tools.javac.Main","--release","8","-proc:none","-d",file("classes"),file("DexProbe.java"));
+                File input=new File(work,"classes/com/pocketstudio/dexprobe/DexProbe.class"); require(input.isFile()&&input.length()>0,"Missing compiled class");
+                run("D8 CLASS TO DEX","-cp",file("d8.jar"),"com.android.tools.r8.D8","--release","--min-api","30","--lib",file("android.jar"),"--output",file("d8"),input.getAbsolutePath());
+                checkDex(new File(work,"d8/classes.dex"),"D8");
+                run("R8 SHRINK AND OPTIMIZE","-cp",file("d8.jar"),"com.android.tools.r8.R8","--release","--min-api","30","--lib",file("android.jar"),"--pg-conf",file("keep.pro"),"--output",file("r8"),input.getAbsolutePath());
+                checkDex(new File(work,"r8/classes.dex"),"R8");
+                log.append("\nPOCKET_DEX_PROBE_PASS\n");
+            }
+            private void checkDex(File f,String label) throws Exception {
+                require(f.isFile()&&f.length()>=112&&f.length()<=8*1024*1024,"Invalid DEX size"); byte[] b=Files.readAllBytes(f.toPath());
+                require(b[0]=='d'&&b[1]=='e'&&b[2]=='x'&&b[3]=='\n'&&b[7]==0,"Invalid DEX magic"); ByteBuffer hdr=ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN); require(hdr.getInt(32)==b.length,"DEX header length mismatch");
+                MessageDigest sha=MessageDigest.getInstance("SHA-1");sha.update(b,32,b.length-32);require(Arrays.equals(sha.digest(),Arrays.copyOfRange(b,12,32)),"DEX signature mismatch");
+                Adler32 ad=new Adler32();ad.update(b,12,b.length-12);require((hdr.getInt(8)&0xffffffffL)==ad.getValue(),"DEX checksum mismatch");
+                InMemoryDexClassLoader loader=new InMemoryDexClassLoader(ByteBuffer.wrap(b).asReadOnlyBuffer(),getClassLoader());
+                Class<?> c=loader.loadClass("com.pocketstudio.dexprobe.DexProbe");require(c.getClassLoader()==loader,"Unexpected class loader");
+                Object result=c.getMethod("run").invoke(null);require("Made on Mobile: 5050".equals(result),"Wrong ART result: "+result);
+                log.append(label).append(" DEX bytes: ").append(b.length).append("\nDEX header, SHA1 and checksum: PASS\nART execution: ").append(result).append("\n");
+            }
+            private String run(String label,String... args) throws Exception {
+                File output=new File(work,"process.log"); List<String> cmd=new ArrayList<>(Arrays.asList(launcher.getAbsolutePath(),"-Xint","-Xms16m","-Xmx384m","-XX:-UsePerfData","-Djava.io.tmpdir="+file("tmp"),"-Duser.home="+work,"-Djava.awt.headless=true"));cmd.addAll(Arrays.asList(args));
+                ProcessBuilder pb=new ProcessBuilder(cmd).directory(work).redirectErrorStream(true).redirectOutput(output); Map<String,String> env=pb.environment();env.put("JAVA_HOME",home.getAbsolutePath());env.put("POCKET_JAVA_HOME",home.getAbsolutePath());env.put("HOME",work.getAbsolutePath());env.put("TMPDIR",file("tmp"));env.put("LD_LIBRARY_PATH",nativeDir+":"+home+"/lib:"+home+"/lib/server");env.put("PATH",home+"/bin:/system/bin");for(String k:new String[]{"JAVA_TOOL_OPTIONS","_JAVA_OPTIONS","JDK_JAVA_OPTIONS","CLASSPATH"})env.remove(k);
+                log.append("\n--- ").append(label).append(" ---\n");long start=SystemClock.elapsedRealtime();Process p=pb.start(); int code=124;
+                try{ if(p.waitFor(240,TimeUnit.SECONDS))code=p.exitValue(); else {p.destroyForcibly();p.waitFor(5,TimeUnit.SECONDS);} }finally{if(p.isAlive())p.destroyForcibly();}
+                String text;try(InputStream in=new FileInputStream(output)){text=new String(readLimited(in,65536),java.nio.charset.StandardCharsets.UTF_8);}log.append(text).append("\nExit code: ").append(code).append("\nElapsed: ").append(SystemClock.elapsedRealtime()-start).append(" ms\n");require(code==0,label+" failed");return text;
+            }
+            private String file(String n){return new File(work,n).getAbsolutePath();}
+            private String assetText(String n)throws Exception{try(InputStream in=getAssets().open(n)){return new String(readLimited(in,1024*1024),java.nio.charset.StandardCharsets.UTF_8);}}
+            private void copyAsset(String n,File dst)throws Exception{try(InputStream in=getAssets().open(n);OutputStream out=new FileOutputStream(dst)){byte[] b=new byte[65536];int k;while((k=in.read(b))!=-1)out.write(b,0,k);}}
+            private static byte[] readLimited(InputStream in,int max)throws IOException{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;while(out.size()<max&&(n=in.read(b,0,Math.min(b.length,max-out.size())))!=-1)out.write(b,0,n);return out.toByteArray();}
+            private static String hash(File f)throws Exception{MessageDigest m=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)m.update(b,0,n);}StringBuilder s=new StringBuilder();for(byte b:m.digest())s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
+            private static void require(boolean v,String msg)throws IOException{if(!v)throw new IOException(msg);}
+            private static void write(File f,String s)throws IOException{try(OutputStream o=new FileOutputStream(f)){o.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));}}
+            private static void remove(File f)throws IOException{if(!Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return;if(!Files.isSymbolicLink(f.toPath())&&f.isDirectory()){File[] children=f.listFiles();require(children!=null,"Cannot list "+f);for(File c:children)remove(c);}Files.delete(f.toPath());}
+        }
+        JAVA
+        cat > lab/assets/DexProbe.java <<'PROBE'
+        package com.pocketstudio.dexprobe;
+        public class DexProbe {
+            public static String run() {
+                int sum = 0;
+                for (int i = 1; i <= 100; i++) sum += i;
+                return "Made on Mobile: " + sum;
+            }
+            public static String unusedMethod() { return "unused code"; }
+        }
+        PROBE
+        cat > lab/assets/keep.pro <<'KEEP'
+        -keep class com.pocketstudio.dexprobe.DexProbe {
+            public static java.lang.String run();
+        }
+        -dontobfuscate
+        KEEP
+        cat > lab/AndroidManifest.xml <<'XML'
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.dexlab" android:versionCode="1" android:versionName="3C4">
+          <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+          <application android:label="Pocket Studio DEX Lab" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
+            <activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          </application>
+        </manifest>
+        XML
+        cat > lab/res/values/strings.xml <<'RES'
+        <resources><string name="app_name">Pocket Studio DEX Lab</string></resources>
+        RES
+    - name: Host smoke test using exact bundled tools and fixture
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p host/classes host/d8 host/r8
+        javac --release 8 -proc:none -d host/classes lab/assets/DexProbe.java
+        input=host/classes/com/pocketstudio/dexprobe/DexProbe.class
+        java -cp lab/assets/d8.jar com.android.tools.r8.D8 --release --min-api 30 --lib lab/assets/android.jar --output host/d8 "$input"
+        java -cp lab/assets/d8.jar com.android.tools.r8.R8 --release --min-api 30 --lib lab/assets/android.jar --pg-conf lab/assets/keep.pro --output host/r8 "$input"
+        python3 - <<'PYCODE'
+        import hashlib, struct, zlib
+        from pathlib import Path
+        for p in [Path('host/d8/classes.dex'),Path('host/r8/classes.dex')]:
+            b=p.read_bytes(); assert b.startswith(b'dex\n') and b[7]==0
+            assert struct.unpack_from('<I',b,32)[0]==len(b)
+            assert b[12:32]==hashlib.sha1(b[32:]).digest()
+            assert struct.unpack_from('<I',b,8)[0]==zlib.adler32(b[12:])
+            print(p,len(b),'DEX validation passed')
+        PYCODE
+    - name: Build sign and verify DEX Lab APK
+      shell: bash
+      run: |
+        set -euo pipefail
+        "$BUILD_TOOLS/aapt2" compile --dir lab/res -o lab/compiled.zip
+        "$BUILD_TOOLS/aapt2" link -o lab/base.apk -I "$ANDROID_JAR" --manifest lab/AndroidManifest.xml -A lab/assets lab/compiled.zip
+        javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/dexlab/MainActivity.java
+        mapfile -t classes < <(find lab/classes -name '*.class' -type f | sort)
+        test "${#classes[@]}" -gt 0
+        "$BUILD_TOOLS/d8" --min-api 30 --lib "$ANDROID_JAR" --output lab/dex "${classes[@]}"
+        python3 - <<'PYCODE'
+        from zipfile import ZipFile, ZIP_STORED
+        from pathlib import Path
+        with ZipFile('lab/base.apk','a') as z:
+            z.write('lab/dex/classes.dex','classes.dex',compress_type=ZIP_STORED)
+            for p in sorted(Path('lab/native').glob('*.so')): z.write(p,'lib/arm64-v8a/'+p.name,compress_type=ZIP_STORED)
+        PYCODE
+        "$BUILD_TOOLS/zipalign" -P 16 -f 4 lab/base.apk lab/aligned.apk
+        keytool -genkeypair -keystore lab/test-key.jks -storepass android -keypass android -alias pockettest -dname 'CN=Pocket Studio DEX Lab Test' -keyalg RSA -keysize 2048 -validity 3650 -storetype JKS -noprompt
+        apk=output/PocketStudio-Phase3C4-DexLab.apk
+        "$BUILD_TOOLS/apksigner" sign --ks lab/test-key.jks --ks-pass pass:android --key-pass pass:android --out "$apk" lab/aligned.apk
+        "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" | tee reports/signing.txt
+        "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+        "$BUILD_TOOLS/aapt" dump permissions "$apk" | tee reports/permissions.txt
+        if grep -q android.permission.INTERNET reports/permissions.txt; then exit 1; fi
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        from zipfile import ZipFile
+        import hashlib
+        with ZipFile('output/PocketStudio-Phase3C4-DexLab.apk') as z:
+            assert z.testzip() is None
+            assert 'classes.dex' in z.namelist()
+            for p in Path('lab/native').glob('*.so'): assert hashlib.sha256(z.read('lib/arm64-v8a/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
+            for p in Path('lab/assets').iterdir(): assert hashlib.sha256(z.read('assets/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
+        print('APK native libraries and assets match source bytes')
+        PYCODE
+        sha256sum "$apk" > reports/SHA256SUMS.txt
+    - name: Upload APK only
+      uses: actions/upload-artifact@v4
+      with:
+        name: PocketStudio-Phase3C4-DexLab-APK
+        path: output/PocketStudio-Phase3C4-DexLab.apk
+        if-no-files-found: error
+        retention-days: 7
+    - name: Upload separate verification reports
+      uses: actions/upload-artifact@v4
+      with:
+        name: PocketStudio-Phase3C4-Reports
+        path: reports/
+        if-no-files-found: error
+        retention-days: 7
