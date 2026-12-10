@@ -15,7 +15,7 @@ jobs:
         set -euo pipefail
         curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16444922661/zip" -o java.zip
         echo '6a3d2113e0e29c61566889f275dc09f68d4ce1df8ddc772cdbab3759bfe185e9  java.zip' | sha256sum -c -
-        mkdir -p lab/assets lab/native lab/src/com/pocketstudio/gradlelab/projectlab lab/res/values lab/classes lab/dex output reports
+        mkdir -p lab/assets lab/native lab/src/com/pocketstudio/gradlelab/projectlabfix1 lab/res/values lab/classes lab/dex output reports
         python3 - <<'PYCODE'
         from zipfile import ZipFile
         from pathlib import Path
@@ -59,8 +59,8 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        cat > lab/src/com/pocketstudio/gradlelab/projectlab/MainActivity.java <<'JAVA'
-        package com.pocketstudio.gradlelab.projectlab;
+        cat > lab/src/com/pocketstudio/gradlelab/projectlabfix1/MainActivity.java <<'JAVA'
+        package com.pocketstudio.gradlelab.projectlabfix1;
 
         import android.app.Activity;
         import android.os.Bundle;
@@ -92,7 +92,7 @@ jobs:
                 getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 LinearLayout root = new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24); root.setBackgroundColor(0xff101817);
                 TextView title = new TextView(this); title.setText("Pocket Studio | Project Lab"); title.setTextSize(26); title.setTextColor(Color.WHITE); root.addView(title);
-                TextView sub = new TextView(this); sub.setText("PHASE 3C5B • GRADLE 8.14.3\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
+                TextView sub = new TextView(this); sub.setText("PHASE 3C5B FIX 1 • GRADLE 8.14.3\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
                 TextView notice=new TextView(this); notice.setText("Socket permission enabled for Gradle internals. For offline testing, turn airplane mode ON and Wi-Fi OFF. Run trusted code only."); notice.setTextColor(0xffdddddd); root.addView(notice);
                 versions = new Button(this); versions.setText("Check Gradle version"); root.addView(versions);
                 probe = new Button(this); probe.setText("Run offline Gradle task"); root.addView(probe);
@@ -113,14 +113,14 @@ jobs:
                 versions.setEnabled(false); probe.setEnabled(false); project.setEnabled(false); status.setText("RUNNING"); console.setText("Preparing JDK and Gradle. Running local tools...");
                 new Thread(() -> {
                     boolean pass=false; log.setLength(0);
-                    log.append("POCKET GRADLE LAB 3C5B\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
+                    log.append("POCKET GRADLE LAB 3C5B FIX 1\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
                     try { prepare(); test(mode != 0); if(mode == 2) testProject(); pass=true; } catch (Throwable e) { StringWriter trace=new StringWriter(); e.printStackTrace(new PrintWriter(trace)); log.append("\nFAIL: ").append(trace.toString()).append('\n'); }
                     final boolean ok=pass; final String report=log.toString();
                     runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?"PASS":"FAIL"); status.setTextColor(ok?0xff69dfa4:0xffef7777); versions.setEnabled(true); probe.setEnabled(true); project.setEnabled(true); });
                 },"gradle-probe").start();
             }
             private void prepare() throws Exception {
-                home=new File(getFilesDir(),"pocket-jdk-3c1b"); nativeDir=new File(getApplicationInfo().nativeLibraryDir); launcher=new File(nativeDir,"libpocket_java.so");
+                home=new File(getFilesDir(),"pocket-jdk-3c1b").getCanonicalFile(); nativeDir=new File(getApplicationInfo().nativeLibraryDir); launcher=new File(nativeDir,"libpocket_java.so");
                 File marker=new File(home,".ready");
                 if (!marker.isFile()) {
                     require(getFilesDir().getUsableSpace()>800L*1024*1024,"Need 800 MiB free for initial runtime and Gradle extraction");
@@ -194,11 +194,16 @@ jobs:
                 log.append("Verified task output file: 5050\nPOCKET_GRADLE_TASK_PASS\n");
             }
             private String projectBuild(File dir,String label,int expected,String... tasks) throws Exception {
-                List<String> args=new ArrayList<>(Arrays.asList("--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","-p",dir.getAbsolutePath()));
+                List<String> args=new ArrayList<>(Arrays.asList("--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","--info","-p",dir.getAbsolutePath()));
                 args.addAll(Arrays.asList(tasks));
                 String result=runChecked(label,true,expected,args.toArray(new String[0]));
                 require(!result.contains("single-use Daemon")&&!result.contains("Starting a Gradle Daemon"),"Unexpected daemon launch reported");
                 if(expected==0)require(result.contains("BUILD SUCCESSFUL"),label+" missing success marker");
+                if(result.contains("> Task :compileJava") && !result.contains(":compileJava UP-TO-DATE") && !result.contains(":compileJava NO-SOURCE")) {
+                    require(result.contains("Compilation mode: in-process compilation"),label+" did not use the Gradle in-process compiler");
+                    require(result.contains("POCKET_COMPILER_PREFLIGHT_PASS"),label+" missing compiler preflight");
+                }
+                require(!result.contains("Starting process 'Gradle Worker Daemon"),label+" unexpectedly launched a compiler worker");
                 return result;
             }
             private String verifyProjectJar(File jar,int value) throws Exception {
@@ -257,6 +262,7 @@ jobs:
             private String runChecked(String label,boolean gradle,int expected,String... args) throws Exception {
                 File output=new File(work,"process.log");
                 String jvmArgs="-Xint -Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= -Djava.io.tmpdir="+file("tmp");
+                if(gradle) jvmArgs+=" --add-exports=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED --add-exports=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED";
                 List<String> cmd=new ArrayList<>();cmd.add(launcher.getAbsolutePath());cmd.addAll(Arrays.asList(jvmArgs.split(" ")));
                 cmd.addAll(Arrays.asList("-Duser.home="+work,"-Djava.awt.headless=true","-Dorg.gradle.native=false","-Dorg.gradle.internal.instrumentation.agent=false","-Dorg.gradle.vfs.watch=false","-Dorg.gradle.daemon=false","-Dorg.gradle.jvmargs="+jvmArgs));
                 if(gradle)cmd.addAll(Arrays.asList("-jar",new File(gradleHome,"lib/gradle-gradle-cli-main-8.14.3.jar").getAbsolutePath(),"-g",gradleUserHome.getAbsolutePath()));
@@ -321,16 +327,16 @@ jobs:
         }
         GRADLE
         cat > lab/AndroidManifest.xml <<'XML'
-        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.gradlelab.projectlab" android:versionCode="1" android:versionName="3C5B">
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.gradlelab.projectlabfix1" android:versionCode="1" android:versionName="3C5B-Fix1">
           <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
           <uses-permission android:name="android.permission.INTERNET" />
-          <application android:label="Pocket Studio Gradle Project Lab" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
-            <activity android:name="com.pocketstudio.gradlelab.projectlab.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          <application android:label="Pocket Studio Gradle Project Fix 1" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
+            <activity android:name="com.pocketstudio.gradlelab.projectlabfix1.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
           </application>
         </manifest>
         XML
         cat > lab/res/values/strings.xml <<'RES'
-        <resources><string name="app_name">Pocket Studio Gradle Project Lab</string></resources>
+        <resources><string name="app_name">Pocket Studio Gradle Project Fix 1</string></resources>
         RES
 
         cat > lab/assets/project-settings.gradle <<'FIXTURE0'
@@ -345,6 +351,21 @@ jobs:
             options.encoding = 'UTF-8'
             options.fork = false
             options.incremental = true
+            doFirst {
+                def metadata = javaCompiler.get().metadata
+                def current = new File(System.getProperty('java.home')).canonicalFile
+                def selected = metadata.installationPath.asFile.canonicalFile
+                def compilerModule = ModuleLayer.boot().findModule('jdk.compiler').orElseThrow()
+                def consumer = getClass().getModule()
+                def apiExport = compilerModule.isExported('com.sun.tools.javac.api', consumer)
+                def utilExport = compilerModule.isExported('com.sun.tools.javac.util', consumer)
+                logger.lifecycle("Pocket JVM home: ${current}; compiler home: ${selected}")
+                logger.lifecycle("Pocket compiler current JVM: ${metadata.isCurrentJvm()}; api export: ${apiExport}; util export: ${utilExport}")
+                if (current != selected || !metadata.isCurrentJvm() || !apiExport || !utilExport || javax.tools.ToolProvider.getSystemJavaCompiler() == null) {
+                    throw new GradleException('Pocket compiler preflight failed: current JDK or compiler module access mismatch')
+                }
+                logger.lifecycle('POCKET_COMPILER_PREFLIGHT_PASS')
+            }
         }
         tasks.named('jar') {
             archiveFileName = 'pocket-project.jar'
@@ -397,7 +418,7 @@ jobs:
         cp lab/assets/{settings.gradle,build.gradle} host/project/
         jar="$PWD/host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar"
         home="$PWD/host/gradle-user-home"
-        opts=(-Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= "-Djava.io.tmpdir=$PWD/host/tmp")
+        opts=(--add-exports=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED --add-exports=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED -Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= "-Djava.io.tmpdir=$PWD/host/tmp")
         common=(-Dorg.gradle.native=false -Dorg.gradle.internal.instrumentation.agent=false -Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false "-Dorg.gradle.jvmargs=${opts[*]}")
         java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --version | tee reports/gradle-host-version.txt
         grep -F 'Gradle 8.14.3' reports/gradle-host-version.txt
@@ -416,11 +437,14 @@ jobs:
         cp lab/assets/ProjectMessage.java "$p/src/main/java/pocket/probe/Message.java"
         export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
         run_project() {
-          java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --offline --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace -p "$p" "$@"
+          java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --offline --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace --info -p "$p" "$@"
         }
         run_project clean build | tee reports/host-project-clean.txt
         grep -F 'BUILD SUCCESSFUL' reports/host-project-clean.txt
         grep -F '> Task :compileJava' reports/host-project-clean.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-clean.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-clean.txt
+        if grep -F "Starting process 'Gradle Worker Daemon" reports/host-project-clean.txt; then exit 1; fi
         grep -F '> Task :jar' reports/host-project-clean.txt
         outjar="$p/build/libs/pocket-project.jar"
         java -jar "$outjar" | tee reports/host-project-run.txt
@@ -433,6 +457,8 @@ jobs:
         sed -i 's/return total;/return total + 1;/' "$p/src/main/java/pocket/probe/Calculator.java"
         run_project build | tee reports/host-project-edited.txt
         grep -F 'BUILD SUCCESSFUL' reports/host-project-edited.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-edited.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-edited.txt
         ! grep -F ':compileJava UP-TO-DATE' reports/host-project-edited.txt
         java -jar "$outjar" | tee reports/host-project-edited-run.txt
         grep -Fx POCKET_PROJECT_RESULT=5051 reports/host-project-edited-run.txt
@@ -444,11 +470,15 @@ jobs:
         set -e
         test "$code" = 1
         grep -F ':compileJava FAILED' reports/host-project-expected-error.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-expected-error.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-expected-error.txt
         grep -F 'cannot find symbol' reports/host-project-expected-error.txt
         grep -F 'pocketUndefinedSymbol' reports/host-project-expected-error.txt
         cp lab/assets/ProjectCalculator.java "$p/src/main/java/pocket/probe/Calculator.java"
         run_project clean build | tee reports/host-project-recovered.txt
         grep -F 'BUILD SUCCESSFUL' reports/host-project-recovered.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-recovered.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-recovered.txt
         java -jar "$outjar" | tee reports/host-project-recovered-run.txt
         grep -Fx POCKET_PROJECT_RESULT=5050 reports/host-project-recovered-run.txt
         test "$original" = "$(sha256sum "$outjar" | cut -d' ' -f1)"
@@ -459,7 +489,7 @@ jobs:
         set -euo pipefail
         "$BUILD_TOOLS/aapt2" compile --dir lab/res -o lab/compiled.zip
         "$BUILD_TOOLS/aapt2" link -o lab/base.apk -I "$ANDROID_JAR" --manifest lab/AndroidManifest.xml -A lab/assets lab/compiled.zip
-        javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/gradlelab/projectlab/MainActivity.java
+        javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/gradlelab/projectlabfix1/MainActivity.java
         mapfile -t classes < <(find lab/classes -name '*.class' -type f | sort)
         test "${#classes[@]}" -gt 0
         "$BUILD_TOOLS/d8" --min-api 30 --lib "$ANDROID_JAR" --output lab/dex "${classes[@]}"
@@ -472,7 +502,7 @@ jobs:
         PYCODE
         "$BUILD_TOOLS/zipalign" -P 16 -f 4 lab/base.apk lab/aligned.apk
         keytool -genkeypair -keystore lab/test-key.jks -storepass android -keypass android -alias pockettest -dname 'CN=Pocket Studio Gradle Lab Test' -keyalg RSA -keysize 2048 -validity 3650 -storetype JKS -noprompt
-        apk=output/PocketStudio-Phase3C5B-GradleProjectLab.apk
+        apk=output/PocketStudio-Phase3C5B-Fix1-GradleProjectLab.apk
         "$BUILD_TOOLS/apksigner" sign --ks lab/test-key.jks --ks-pass pass:android --key-pass pass:android --out "$apk" lab/aligned.apk
         "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" | tee reports/signing.txt
         "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
@@ -482,7 +512,7 @@ jobs:
         from pathlib import Path
         from zipfile import ZipFile
         import hashlib
-        with ZipFile('output/PocketStudio-Phase3C5B-GradleProjectLab.apk') as z:
+        with ZipFile('output/PocketStudio-Phase3C5B-Fix1-GradleProjectLab.apk') as z:
             assert z.testzip() is None
             assert 'classes.dex' in z.namelist()
             for p in Path('lab/native').glob('*.so'): assert hashlib.sha256(z.read('lib/arm64-v8a/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
@@ -493,14 +523,14 @@ jobs:
     - name: Upload APK only
       uses: actions/upload-artifact@v4
       with:
-        name: PocketStudio-Phase3C5B-GradleProjectLab-APK
-        path: output/PocketStudio-Phase3C5B-GradleProjectLab.apk
+        name: PocketStudio-Phase3C5B-Fix1-GradleProjectLab-APK
+        path: output/PocketStudio-Phase3C5B-Fix1-GradleProjectLab.apk
         if-no-files-found: error
         retention-days: 7
     - name: Upload separate verification reports
       uses: actions/upload-artifact@v4
       with:
-        name: PocketStudio-Phase3C5B-Reports
+        name: PocketStudio-Phase3C5B-Fix1-Reports
         path: reports/
         if-no-files-found: error
         retention-days: 7
