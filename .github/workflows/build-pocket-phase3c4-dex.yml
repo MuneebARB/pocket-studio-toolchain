@@ -92,12 +92,18 @@ jobs:
                 super.onCreate(state);
                 LinearLayout root = new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24); root.setBackgroundColor(0xff101817);
                 TextView title = new TextView(this); title.setText("Pocket Studio | DEX Lab"); title.setTextSize(26); title.setTextColor(Color.WHITE); root.addView(title);
-                TextView sub = new TextView(this); sub.setText("PHASE 3C4 • D8 / R8 / SDK 36\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
+                TextView sub = new TextView(this); sub.setText("PHASE 3C4 FIX 1 • D8 / R8 / SDK 36\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
                 versions = new Button(this); versions.setText("Check D8 / R8 versions"); root.addView(versions);
                 probe = new Button(this); probe.setText("Run offline DEX test"); root.addView(probe);
                 Button copy = new Button(this); copy.setText("Copy diagnostics"); root.addView(copy);
                 status = new TextView(this); status.setTextSize(20); status.setTextColor(0xff80cbc4); root.addView(status);
                 ScrollView sc = new ScrollView(this); console = new TextView(this); console.setTextColor(Color.WHITE); console.setTextSize(13); console.setTypeface(android.graphics.Typeface.MONOSPACE); console.setPadding(12,12,12,12); console.setBackgroundColor(0xff090f0e); console.setTextIsSelectable(true); console.setText(last); sc.addView(console); root.addView(sc,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root);
+                root.setOnApplyWindowInsetsListener((v,insets) -> {
+                    android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                    v.setPadding(24+bars.left,24+bars.top,24+bars.right,24+bars.bottom);
+                    return insets;
+                });
+                root.requestApplyInsets();
                 versions.setOnClickListener(v -> start(false)); probe.setOnClickListener(v -> start(true));
                 copy.setOnClickListener(v -> ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("DEX diagnostics",last)));
             }
@@ -105,8 +111,8 @@ jobs:
                 versions.setEnabled(false); probe.setEnabled(false); status.setText("RUNNING"); console.setText("Preparing JDK and running local tools...");
                 new Thread(() -> {
                     boolean pass=false; log.setLength(0);
-                    log.append("POCKET DEX LAB 3C4\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
-                    try { prepare(); test(full); pass=true; } catch (Throwable e) { log.append("\nFAIL: ").append(e).append('\n'); }
+                    log.append("POCKET DEX LAB 3C4 FIX 1\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
+                    try { prepare(); test(full); pass=true; } catch (Throwable e) { StringWriter trace=new StringWriter(); e.printStackTrace(new PrintWriter(trace)); log.append("\nFAIL: ").append(trace.toString()).append('\n'); }
                     final boolean ok=pass; final String report=log.toString();
                     runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?"PASS":"FAIL"); status.setTextColor(ok?0xff69dfa4:0xffef7777); versions.setEnabled(true); probe.setEnabled(true); });
                 },"dex-probe").start();
@@ -165,10 +171,19 @@ jobs:
                 require(b[0]=='d'&&b[1]=='e'&&b[2]=='x'&&b[3]=='\n'&&b[7]==0,"Invalid DEX magic"); ByteBuffer hdr=ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN); require(hdr.getInt(32)==b.length,"DEX header length mismatch");
                 MessageDigest sha=MessageDigest.getInstance("SHA-1");sha.update(b,32,b.length-32);require(Arrays.equals(sha.digest(),Arrays.copyOfRange(b,12,32)),"DEX signature mismatch");
                 Adler32 ad=new Adler32();ad.update(b,12,b.length-12);require((hdr.getInt(8)&0xffffffffL)==ad.getValue(),"DEX checksum mismatch");
-                InMemoryDexClassLoader loader=new InMemoryDexClassLoader(ByteBuffer.wrap(b).asReadOnlyBuffer(),getClassLoader());
+                log.append(label).append(" DEX bytes: ").append(b.length).append("\nDEX header, SHA1 and checksum: PASS\n");
+                ByteBuffer dexBuffer=directDexBuffer(b);
+                log.append("ART buffer: direct=").append(dexBuffer.isDirect()).append("; bytes=").append(dexBuffer.remaining()).append('\n');
+                InMemoryDexClassLoader loader=new InMemoryDexClassLoader(dexBuffer,getClassLoader());
                 Class<?> c=loader.loadClass("com.pocketstudio.dexprobe.DexProbe");require(c.getClassLoader()==loader,"Unexpected class loader");
                 Object result=c.getMethod("run").invoke(null);require("Made on Mobile: 5050".equals(result),"Wrong ART result: "+result);
-                log.append(label).append(" DEX bytes: ").append(b.length).append("\nDEX header, SHA1 and checksum: PASS\nART execution: ").append(result).append("\n");
+                log.append(label).append(" ART execution: ").append(result).append("\n");
+            }
+            private static ByteBuffer directDexBuffer(byte[] bytes) {
+                ByteBuffer buffer=ByteBuffer.allocateDirect(bytes.length);
+                buffer.put(bytes);
+                buffer.flip();
+                return buffer;
             }
             private String run(String label,String... args) throws Exception {
                 File output=new File(work,"process.log"); List<String> cmd=new ArrayList<>(Arrays.asList(launcher.getAbsolutePath(),"-Xint","-Xms16m","-Xmx384m","-XX:-UsePerfData","-Djava.io.tmpdir="+file("tmp"),"-Duser.home="+work,"-Djava.awt.headless=true"));cmd.addAll(Arrays.asList(args));
@@ -205,10 +220,10 @@ jobs:
         -dontobfuscate
         KEEP
         cat > lab/AndroidManifest.xml <<'XML'
-        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.dexlab" android:versionCode="1" android:versionName="3C4">
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.dexlab.fix1" android:versionCode="1" android:versionName="3C4-Fix1">
           <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
-          <application android:label="Pocket Studio DEX Lab" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
-            <activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          <application android:label="Pocket Studio DEX Lab Fix 1" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
+            <activity android:name="com.pocketstudio.dexlab.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
           </application>
         </manifest>
         XML
@@ -234,6 +249,41 @@ jobs:
             assert struct.unpack_from('<I',b,8)[0]==zlib.adler32(b[12:])
             print(p,len(b),'DEX validation passed')
         PYCODE
+    - name: Regression test for direct DEX buffer
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p host/buffer
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        import re
+        src=Path('lab/src/com/pocketstudio/dexlab/MainActivity.java').read_text()
+        method=re.search(r'private static ByteBuffer directDexBuffer\(byte\[\] bytes\) \{.*?\n    \}',src,re.S)
+        assert method, 'Production DEX buffer helper not found'
+        program='''import java.nio.*;
+        import java.nio.file.*;
+        import java.util.Arrays;
+        public class BufferRegression {
+        ''' + method.group(0) + '''
+          public static void main(String[] args) throws Exception {
+            for (String path : args) {
+              byte[] bytes=Files.readAllBytes(Paths.get(path));
+              ByteBuffer old=ByteBuffer.wrap(bytes).asReadOnlyBuffer();
+              try { old.array(); throw new AssertionError("Expected old buffer failure"); }
+              catch (ReadOnlyBufferException expected) { System.out.println("Old failure reproduced"); }
+              ByteBuffer fixed=directDexBuffer(bytes);
+              if (!fixed.isDirect() || fixed.position()!=0 || fixed.limit()!=bytes.length) throw new AssertionError("Bad direct buffer");
+              byte[] actual=new byte[fixed.remaining()]; fixed.duplicate().get(actual);
+              if (!Arrays.equals(bytes,actual)) throw new AssertionError("DEX bytes changed");
+              System.out.println(path+": DIRECT_BUFFER_PASS");
+            }
+          }
+        }
+        '''
+        Path('host/buffer/BufferRegression.java').write_text(program)
+        PYCODE
+        javac --release 8 -d host/buffer host/buffer/BufferRegression.java
+        java -cp host/buffer BufferRegression host/d8/classes.dex host/r8/classes.dex | tee reports/buffer-regression.txt
     - name: Build sign and verify DEX Lab APK
       shell: bash
       run: |
@@ -253,7 +303,7 @@ jobs:
         PYCODE
         "$BUILD_TOOLS/zipalign" -P 16 -f 4 lab/base.apk lab/aligned.apk
         keytool -genkeypair -keystore lab/test-key.jks -storepass android -keypass android -alias pockettest -dname 'CN=Pocket Studio DEX Lab Test' -keyalg RSA -keysize 2048 -validity 3650 -storetype JKS -noprompt
-        apk=output/PocketStudio-Phase3C4-DexLab.apk
+        apk=output/PocketStudio-Phase3C4-Fix1-DexLab.apk
         "$BUILD_TOOLS/apksigner" sign --ks lab/test-key.jks --ks-pass pass:android --key-pass pass:android --out "$apk" lab/aligned.apk
         "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" | tee reports/signing.txt
         "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
@@ -263,7 +313,7 @@ jobs:
         from pathlib import Path
         from zipfile import ZipFile
         import hashlib
-        with ZipFile('output/PocketStudio-Phase3C4-DexLab.apk') as z:
+        with ZipFile('output/PocketStudio-Phase3C4-Fix1-DexLab.apk') as z:
             assert z.testzip() is None
             assert 'classes.dex' in z.namelist()
             for p in Path('lab/native').glob('*.so'): assert hashlib.sha256(z.read('lib/arm64-v8a/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
@@ -274,14 +324,14 @@ jobs:
     - name: Upload APK only
       uses: actions/upload-artifact@v4
       with:
-        name: PocketStudio-Phase3C4-DexLab-APK
-        path: output/PocketStudio-Phase3C4-DexLab.apk
+        name: PocketStudio-Phase3C4-Fix1-DexLab-APK
+        path: output/PocketStudio-Phase3C4-Fix1-DexLab.apk
         if-no-files-found: error
         retention-days: 7
     - name: Upload separate verification reports
       uses: actions/upload-artifact@v4
       with:
-        name: PocketStudio-Phase3C4-Reports
+        name: PocketStudio-Phase3C4-Fix1-Reports
         path: reports/
         if-no-files-found: error
         retention-days: 7
