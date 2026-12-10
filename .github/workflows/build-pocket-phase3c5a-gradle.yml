@@ -15,7 +15,7 @@ jobs:
         set -euo pipefail
         curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16425005452/zip" -o java.zip
         echo '3dca37b6eebca457131f16ea9a3afe8c316b2cd33c5199f82a690cc1d0f505d9  java.zip' | sha256sum -c -
-        mkdir -p lab/assets lab/native lab/src/com/pocketstudio/gradlelab lab/res/values lab/classes lab/dex output reports
+        mkdir -p lab/assets lab/native lab/src/com/pocketstudio/gradlelab/fix1 lab/res/values lab/classes lab/dex output reports
         python3 - <<'PYCODE'
         from zipfile import ZipFile
         from pathlib import Path
@@ -60,8 +60,8 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        cat > lab/src/com/pocketstudio/gradlelab/MainActivity.java <<'JAVA'
-        package com.pocketstudio.gradlelab;
+        cat > lab/src/com/pocketstudio/gradlelab/fix1/MainActivity.java <<'JAVA'
+        package com.pocketstudio.gradlelab.fix1;
 
         import android.app.Activity;
         import android.os.Bundle;
@@ -92,7 +92,8 @@ jobs:
                 super.onCreate(state);
                 LinearLayout root = new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24); root.setBackgroundColor(0xff101817);
                 TextView title = new TextView(this); title.setText("Pocket Studio | Gradle Lab"); title.setTextSize(26); title.setTextColor(Color.WHITE); root.addView(title);
-                TextView sub = new TextView(this); sub.setText("PHASE 3C5A • GRADLE 8.14.3\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
+                TextView sub = new TextView(this); sub.setText("PHASE 3C5A FIX 1 • GRADLE 8.14.3\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
+                TextView notice=new TextView(this); notice.setText("Socket permission enabled for Gradle internals. For offline testing, turn airplane mode ON and Wi-Fi OFF. Run trusted code only."); notice.setTextColor(0xffdddddd); root.addView(notice);
                 versions = new Button(this); versions.setText("Check Gradle version"); root.addView(versions);
                 probe = new Button(this); probe.setText("Run offline Gradle task"); root.addView(probe);
                 Button copy = new Button(this); copy.setText("Copy diagnostics"); root.addView(copy);
@@ -111,7 +112,7 @@ jobs:
                 versions.setEnabled(false); probe.setEnabled(false); status.setText("RUNNING"); console.setText("Preparing JDK and Gradle. Running local tools...");
                 new Thread(() -> {
                     boolean pass=false; log.setLength(0);
-                    log.append("POCKET GRADLE LAB 3C5A\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
+                    log.append("POCKET GRADLE LAB 3C5A FIX 1\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
                     try { prepare(); test(full); pass=true; } catch (Throwable e) { StringWriter trace=new StringWriter(); e.printStackTrace(new PrintWriter(trace)); log.append("\nFAIL: ").append(trace.toString()).append('\n'); }
                     final boolean ok=pass; final String report=log.toString();
                     runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?"PASS":"FAIL"); status.setTextColor(ok?0xff69dfa4:0xffef7777); versions.setEnabled(true); probe.setEnabled(true); });
@@ -181,6 +182,9 @@ jobs:
                 require(version.contains("Gradle 8.14.3"),"Unexpected Gradle version");
                 log.append("POCKET_GRADLE_VERSION_PASS\n");
                 if(!full)return;
+                // Diagnose the exact failing JDK networking layer, then still run the real Gradle test.
+                File socketProbe=new File(work,"PocketSocketProbe.class"); copyAsset("PocketSocketProbe.class",socketProbe);
+                try { run("LOCAL SOCKET DIAGNOSTICS",false,"-cp",work.getAbsolutePath(),"PocketSocketProbe"); } catch(Exception e) { log.append("Socket diagnostic failed; continuing to actual Gradle task: ").append(e).append('\n'); }
                 String result=run("OFFLINE GRADLE TASK",true,"--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","-p",work.getAbsolutePath(),"pocketProbe");
                 File marker=new File(work,"build/pocket-probe.txt");
                 require(result.contains("BUILD SUCCESSFUL")&&result.contains("POCKET_TASK_RESULT=5050"),"Gradle task output missing");
@@ -212,6 +216,30 @@ jobs:
             private static void remove(File f)throws IOException{if(!Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return;if(!Files.isSymbolicLink(f.toPath())&&f.isDirectory()){File[] children=f.listFiles();require(children!=null,"Cannot list "+f);for(File c:children)remove(c);}Files.delete(f.toPath());}
         }
         JAVA
+        cat > lab/PocketSocketProbe.java <<'SOCKETJAVA'
+        import java.net.*;
+        import java.util.Enumeration;
+        public class PocketSocketProbe {
+            public static void main(String[] args) throws Exception {
+                boolean ok=true;
+                try {
+                    Enumeration<NetworkInterface> interfaces=NetworkInterface.getNetworkInterfaces();
+                    int count=0;
+                    if(interfaces!=null) while(interfaces.hasMoreElements()) { interfaces.nextElement(); count++; }
+                    System.out.println("NetworkInterface enumeration: PASS; count="+count);
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                try(DatagramSocket socket=new DatagramSocket(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),0))) {
+                    System.out.println("IPv4 loopback UDP bind: PASS");
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                try(ServerSocket socket=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) {
+                    System.out.println("IPv4 loopback TCP bind: PASS");
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                if(!ok) System.exit(1);
+                System.out.println("POCKET_LOCAL_SOCKET_PROBE_PASS");
+            }
+        }
+        SOCKETJAVA
+        javac --release 8 -d lab/assets lab/PocketSocketProbe.java
         cat > lab/assets/settings.gradle <<'SETTINGS'
         rootProject.name = 'pocket-gradle-probe'
         SETTINGS
@@ -228,20 +256,23 @@ jobs:
         }
         GRADLE
         cat > lab/AndroidManifest.xml <<'XML'
-        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.gradlelab" android:versionCode="1" android:versionName="3C5A">
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.gradlelab.fix1" android:versionCode="1" android:versionName="3C5A-Fix1">
           <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
-          <application android:label="Pocket Studio Gradle Lab" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
-            <activity android:name="com.pocketstudio.gradlelab.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          <uses-permission android:name="android.permission.INTERNET" />
+          <application android:label="Pocket Studio Gradle Lab Fix 1" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
+            <activity android:name="com.pocketstudio.gradlelab.fix1.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
           </application>
         </manifest>
         XML
         cat > lab/res/values/strings.xml <<'RES'
-        <resources><string name="app_name">Pocket Studio Gradle Lab</string></resources>
+        <resources><string name="app_name">Pocket Studio Gradle Lab Fix 1</string></resources>
         RES
     - name: Host Gradle version and offline task smoke test
       shell: bash
       run: |
         set -euo pipefail
+        java -cp lab/assets PocketSocketProbe | tee reports/host-socket-probe.txt
+        grep -F POCKET_LOCAL_SOCKET_PROBE_PASS reports/host-socket-probe.txt
         mkdir -p host/project host/gradle-user-home host/tmp
         cp lab/assets/{settings.gradle,build.gradle} host/project/
         jar="$PWD/host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar"
@@ -260,7 +291,7 @@ jobs:
         set -euo pipefail
         "$BUILD_TOOLS/aapt2" compile --dir lab/res -o lab/compiled.zip
         "$BUILD_TOOLS/aapt2" link -o lab/base.apk -I "$ANDROID_JAR" --manifest lab/AndroidManifest.xml -A lab/assets lab/compiled.zip
-        javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/gradlelab/MainActivity.java
+        javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/gradlelab/fix1/MainActivity.java
         mapfile -t classes < <(find lab/classes -name '*.class' -type f | sort)
         test "${#classes[@]}" -gt 0
         "$BUILD_TOOLS/d8" --min-api 30 --lib "$ANDROID_JAR" --output lab/dex "${classes[@]}"
@@ -273,17 +304,17 @@ jobs:
         PYCODE
         "$BUILD_TOOLS/zipalign" -P 16 -f 4 lab/base.apk lab/aligned.apk
         keytool -genkeypair -keystore lab/test-key.jks -storepass android -keypass android -alias pockettest -dname 'CN=Pocket Studio Gradle Lab Test' -keyalg RSA -keysize 2048 -validity 3650 -storetype JKS -noprompt
-        apk=output/PocketStudio-Phase3C5A-GradleLab.apk
+        apk=output/PocketStudio-Phase3C5A-Fix1-GradleLab.apk
         "$BUILD_TOOLS/apksigner" sign --ks lab/test-key.jks --ks-pass pass:android --key-pass pass:android --out "$apk" lab/aligned.apk
         "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" | tee reports/signing.txt
         "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
         "$BUILD_TOOLS/aapt" dump permissions "$apk" | tee reports/permissions.txt
-        if grep -q android.permission.INTERNET reports/permissions.txt; then exit 1; fi
+        grep -F android.permission.INTERNET reports/permissions.txt
         python3 - <<'PYCODE'
         from pathlib import Path
         from zipfile import ZipFile
         import hashlib
-        with ZipFile('output/PocketStudio-Phase3C5A-GradleLab.apk') as z:
+        with ZipFile('output/PocketStudio-Phase3C5A-Fix1-GradleLab.apk') as z:
             assert z.testzip() is None
             assert 'classes.dex' in z.namelist()
             for p in Path('lab/native').glob('*.so'): assert hashlib.sha256(z.read('lib/arm64-v8a/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
@@ -294,14 +325,14 @@ jobs:
     - name: Upload APK only
       uses: actions/upload-artifact@v4
       with:
-        name: PocketStudio-Phase3C5A-GradleLab-APK
-        path: output/PocketStudio-Phase3C5A-GradleLab.apk
+        name: PocketStudio-Phase3C5A-Fix1-GradleLab-APK
+        path: output/PocketStudio-Phase3C5A-Fix1-GradleLab.apk
         if-no-files-found: error
         retention-days: 7
     - name: Upload separate verification reports
       uses: actions/upload-artifact@v4
       with:
-        name: PocketStudio-Phase3C5A-Reports
+        name: PocketStudio-Phase3C5A-Fix1-Reports
         path: reports/
         if-no-files-found: error
         retention-days: 7
