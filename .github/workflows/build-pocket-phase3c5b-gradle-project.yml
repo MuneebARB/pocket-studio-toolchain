@@ -1,0 +1,506 @@
+name: Pocket Studio - Phase 3C5B Gradle Project Lab
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build-gradle-lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - name: Retrieve mobile-tested JDK and Gradle from Phase 3C5A Fix 1
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16444922661/zip" -o java.zip
+        echo '6a3d2113e0e29c61566889f275dc09f68d4ce1df8ddc772cdbab3759bfe185e9  java.zip' | sha256sum -c -
+        mkdir -p lab/assets lab/native lab/src/com/pocketstudio/gradlelab/projectlab lab/res/values lab/classes lab/dex output reports
+        python3 - <<'PYCODE'
+        from zipfile import ZipFile
+        from pathlib import Path
+        import hashlib, io, re
+        with ZipFile('java.zip') as outer:
+            names=[n for n in outer.namelist() if n.endswith('/PocketStudio-Phase3C5A-Fix1-GradleLab.apk') or n=='PocketStudio-Phase3C5A-Fix1-GradleLab.apk']
+            assert len(names)==1,names
+            raw=outer.read(names[0]); Path('reports/java-apk-sha256.txt').write_text(hashlib.sha256(raw).hexdigest()+'\n')
+            with ZipFile(io.BytesIO(raw)) as apk:
+                for name in ('pocket-java-runtime.zip','pocket-java-links.txt','pocket-java-native-sha256.txt','gradle-8.14.3-bin.zip'):
+                    Path('lab/assets',name).write_bytes(apk.read('assets/'+name))
+                for line in Path('lab/assets/pocket-java-native-sha256.txt').read_text().splitlines():
+                    digest,name=line.split('  ',1)
+                    assert re.fullmatch(r'lib[A-Za-z0-9_.+-]+\.so',name)
+                    data=apk.read('lib/arm64-v8a/'+name)
+                    assert hashlib.sha256(data).hexdigest()==digest,name
+                    assert data[:4]==b'\x7fELF' and int.from_bytes(data[18:20],'little')==183,name
+                    Path('lab/native',name).write_bytes(data)
+                assert Path('lab/native/libpocket_java.so').is_file()
+                assert Path('lab/native/libjvm.so').is_file()
+        print('Previously tested JDK and Gradle distribution extracted')
+        PYCODE
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Verify reused official Gradle distribution and prepare Android SDK
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+        "$sdk/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+        bt="$sdk/build-tools/36.0.0"
+        printf 'BUILD_TOOLS=%s\nANDROID_JAR=%s\n' "$bt" "$sdk/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+        echo 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  lab/assets/gradle-8.14.3-bin.zip' | sha256sum -c -
+        mkdir -p host/gradle
+        unzip -q lab/assets/gradle-8.14.3-bin.zip -d host/gradle
+        test -f host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar
+        printf '%s\n' 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle-8.14.3-bin.zip' > reports/gradle-distribution-sha256.txt
+        cp host/gradle/gradle-8.14.3/LICENSE reports/gradle-LICENSE.txt
+        if test -f host/gradle/gradle-8.14.3/NOTICE; then cp host/gradle/gradle-8.14.3/NOTICE reports/gradle-NOTICE.txt; fi
+    - name: Generate standalone Gradle Project Lab with verified fixtures
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > lab/src/com/pocketstudio/gradlelab/projectlab/MainActivity.java <<'JAVA'
+        package com.pocketstudio.gradlelab.projectlab;
+
+        import android.app.Activity;
+        import android.os.Bundle;
+        import android.os.Build;
+        import android.os.SystemClock;
+        import android.content.ClipboardManager;
+        import android.content.ClipData;
+        import android.graphics.Color;
+        import android.widget.*;
+        import android.system.Os;
+        import java.io.*;
+        import java.nio.ByteBuffer;
+        import java.nio.ByteOrder;
+        import java.nio.file.Files;
+        import java.security.MessageDigest;
+        import java.util.*;
+        import java.util.concurrent.TimeUnit;
+        import java.util.zip.*;
+
+        public class MainActivity extends Activity {
+            private TextView console, status;
+            private Button versions, probe, project;
+            private String last = "Ready. Run offline Java project build for Phase 3C5B.";
+            private final StringBuilder log = new StringBuilder();
+            private File home, nativeDir, work, launcher, gradleHome, gradleUserHome;
+            private static final String GRADLE_SHA="bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531";
+            @Override public void onCreate(Bundle state) {
+                super.onCreate(state);
+                getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                LinearLayout root = new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24); root.setBackgroundColor(0xff101817);
+                TextView title = new TextView(this); title.setText("Pocket Studio | Project Lab"); title.setTextSize(26); title.setTextColor(Color.WHITE); root.addView(title);
+                TextView sub = new TextView(this); sub.setText("PHASE 3C5B • GRADLE 8.14.3\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
+                TextView notice=new TextView(this); notice.setText("Socket permission enabled for Gradle internals. For offline testing, turn airplane mode ON and Wi-Fi OFF. Run trusted code only."); notice.setTextColor(0xffdddddd); root.addView(notice);
+                versions = new Button(this); versions.setText("Check Gradle version"); root.addView(versions);
+                probe = new Button(this); probe.setText("Run offline Gradle task"); root.addView(probe);
+                project = new Button(this); project.setText("Run offline Java project build"); root.addView(project);
+                Button copy = new Button(this); copy.setText("Copy diagnostics"); root.addView(copy);
+                status = new TextView(this); status.setTextSize(20); status.setTextColor(0xff80cbc4); root.addView(status);
+                ScrollView sc = new ScrollView(this); console = new TextView(this); console.setTextColor(Color.WHITE); console.setTextSize(13); console.setTypeface(android.graphics.Typeface.MONOSPACE); console.setPadding(12,12,12,12); console.setBackgroundColor(0xff090f0e); console.setTextIsSelectable(true); console.setText(last); sc.addView(console); root.addView(sc,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root);
+                root.setOnApplyWindowInsetsListener((v,insets) -> {
+                    android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                    v.setPadding(24+bars.left,24+bars.top,24+bars.right,24+bars.bottom);
+                    return insets;
+                });
+                root.requestApplyInsets();
+                versions.setOnClickListener(v -> start(0)); probe.setOnClickListener(v -> start(1)); project.setOnClickListener(v -> start(2));
+                copy.setOnClickListener(v -> ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Gradle diagnostics",last)));
+            }
+            private void start(int mode) {
+                versions.setEnabled(false); probe.setEnabled(false); project.setEnabled(false); status.setText("RUNNING"); console.setText("Preparing JDK and Gradle. Running local tools...");
+                new Thread(() -> {
+                    boolean pass=false; log.setLength(0);
+                    log.append("POCKET GRADLE LAB 3C5B\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
+                    try { prepare(); test(mode != 0); if(mode == 2) testProject(); pass=true; } catch (Throwable e) { StringWriter trace=new StringWriter(); e.printStackTrace(new PrintWriter(trace)); log.append("\nFAIL: ").append(trace.toString()).append('\n'); }
+                    final boolean ok=pass; final String report=log.toString();
+                    runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?"PASS":"FAIL"); status.setTextColor(ok?0xff69dfa4:0xffef7777); versions.setEnabled(true); probe.setEnabled(true); project.setEnabled(true); });
+                },"gradle-probe").start();
+            }
+            private void prepare() throws Exception {
+                home=new File(getFilesDir(),"pocket-jdk-3c1b"); nativeDir=new File(getApplicationInfo().nativeLibraryDir); launcher=new File(nativeDir,"libpocket_java.so");
+                File marker=new File(home,".ready");
+                if (!marker.isFile()) {
+                    require(getFilesDir().getUsableSpace()>800L*1024*1024,"Need 800 MiB free for initial runtime and Gradle extraction");
+                    remove(home); require(home.mkdirs(),"Cannot create JDK directory");
+                    String prefix=home.getCanonicalPath()+File.separator; long total=0; int count=0;
+                    try (ZipInputStream zip=new ZipInputStream(getAssets().open("pocket-java-runtime.zip"))) {
+                        for (ZipEntry e; (e=zip.getNextEntry())!=null;) {
+                            File dst=new File(home,e.getName()); require(dst.getCanonicalPath().startsWith(prefix),"Invalid JDK entry"); require(++count<=12000,"Too many JDK entries");
+                            if(e.isDirectory()) dst.mkdirs(); else { dst.getParentFile().mkdirs(); try(OutputStream o=new FileOutputStream(dst)){ byte[] b=new byte[65536]; int n; while((n=zip.read(b))!=-1){total+=n;require(total<=420L*1024*1024,"JDK extraction limit");o.write(b,0,n);} } }
+                            zip.closeEntry();
+                        }
+                    }
+                    require(new File(home,"lib/modules").isFile(),"Missing runtime modules"); write(marker,"3c5a\n");
+                }
+                // Recreate aliases pointing exclusively to installed native files.
+                for(String line:assetText("pocket-java-native-sha256.txt").split("\n")){
+                    if(line.trim().isEmpty())continue; String[] f=line.split("  ",2); require(f.length==2 && f[1].matches("lib[A-Za-z0-9_.+-]+[.]so"),"Invalid native hash entry");
+                    require(hash(new File(nativeDir,f[1])).equals(f[0]),"Native hash mismatch: "+f[1]);
+                }
+                for(String line:assetText("pocket-java-links.txt").split("\n")){
+                    if(line.trim().isEmpty())continue; String[] f=line.split("\t",-1);
+                    require(f.length==2 && f[0].matches("(bin|lib)(/[A-Za-z0-9_.+-]+)+") && f[1].matches("lib[A-Za-z0-9_.+-]+[.]so"),"Invalid JDK alias");
+                    for(String x:f[0].split("/"))require(!x.equals(".")&&!x.equals(".."),"Invalid alias path");
+                    File target=new File(nativeDir,f[1]), alias=new File(home,f[0]); require(target.isFile(),"Missing "+target); alias.getParentFile().mkdirs(); Files.deleteIfExists(alias.toPath()); Os.symlink(target.getAbsolutePath(),alias.getAbsolutePath());
+                }
+                require(launcher.canExecute() && new File(home,"lib/server/libjvm.so").isFile(),"Java runtime missing");
+                work=new File(getFilesDir(),"gradle-probe-work"); remove(work); require(work.mkdirs(),"Cannot create work directory");
+                require(new File(work,"tmp").mkdirs(),"Cannot create temp directory");
+                gradleUserHome=new File(work,"gradle-user-home"); require(gradleUserHome.mkdirs(),"Cannot create Gradle user home");
+                File dist=new File(getFilesDir(),"gradle-dist-8.14.3");
+                gradleHome=new File(dist,"gradle-8.14.3");
+                File ready=new File(dist,".ready");
+                File gradleJar=new File(gradleHome,"lib/gradle-gradle-cli-main-8.14.3.jar");
+                if(!ready.isFile() || !gradleJar.isFile()) {
+                    require(getFilesDir().getUsableSpace()>400L*1024*1024,"Need 400 MiB free for Gradle extraction");
+                    remove(dist); require(dist.mkdirs(),"Cannot create Gradle distribution directory");
+                    // Hash the official archive before extracting any entries. No shell execution.
+                    MessageDigest md=MessageDigest.getInstance("SHA-256");
+                    try(InputStream in=getAssets().open("gradle-8.14.3-bin.zip")) { byte[] b=new byte[65536]; int n; while((n=in.read(b))!=-1)md.update(b,0,n); }
+                    StringBuilder actual=new StringBuilder();for(byte b:md.digest())actual.append(String.format(Locale.ROOT,"%02x",b&255));
+                    require(GRADLE_SHA.equals(actual.toString()),"Gradle distribution SHA256 mismatch");
+                    String prefix=dist.getCanonicalPath()+File.separator; long total=0; int count=0;
+                    try(ZipInputStream zip=new ZipInputStream(getAssets().open("gradle-8.14.3-bin.zip"))) {
+                        for(ZipEntry e;(e=zip.getNextEntry())!=null;) {
+                            require(++count<=10000,"Too many Gradle entries");
+                            File dst=new File(dist,e.getName()); require(dst.getCanonicalPath().startsWith(prefix),"Invalid Gradle entry");
+                            if(e.isDirectory()) dst.mkdirs(); else { dst.getParentFile().mkdirs(); try(OutputStream out=new FileOutputStream(dst)){byte[] b=new byte[65536];int n;while((n=zip.read(b))!=-1){total+=n;require(total<=400L*1024*1024,"Gradle extraction limit");out.write(b,0,n);}} }
+                            zip.closeEntry();
+                        }
+                    }
+                    require(gradleJar.isFile(),"Missing Gradle launcher JAR");write(ready,GRADLE_SHA+"\n");
+                }
+                require(new File(gradleHome,"LICENSE").isFile(),"Gradle license missing");
+                log.append("Java native hashes verified\nGradle archive pinned SHA256: ").append(GRADLE_SHA).append("\nGradle home: ").append(gradleHome).append("\n");
+                for(String n:new String[]{"settings.gradle","build.gradle"})copyAsset(n,new File(work,n));
+            }
+            private void test(boolean full) throws Exception {
+                run("JAVA VERSION",false,"-version");
+                String version=run("GRADLE VERSION",true,"--version");
+                require(version.contains("Gradle 8.14.3"),"Unexpected Gradle version");
+                log.append("POCKET_GRADLE_VERSION_PASS\n");
+                if(!full)return;
+                // Diagnose the exact failing JDK networking layer, then still run the real Gradle test.
+                File socketProbe=new File(work,"PocketSocketProbe.class"); copyAsset("PocketSocketProbe.class",socketProbe);
+                try { run("LOCAL SOCKET DIAGNOSTICS",false,"-cp",work.getAbsolutePath(),"PocketSocketProbe"); } catch(Exception e) { log.append("Socket diagnostic failed; continuing to actual Gradle task: ").append(e).append('\n'); }
+                String result=run("OFFLINE GRADLE TASK",true,"--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","-p",work.getAbsolutePath(),"pocketProbe");
+                File marker=new File(work,"build/pocket-probe.txt");
+                require(result.contains("BUILD SUCCESSFUL")&&result.contains("POCKET_TASK_RESULT=5050"),"Gradle task output missing");
+                require(marker.isFile()&&new String(Files.readAllBytes(marker.toPath()),java.nio.charset.StandardCharsets.UTF_8).trim().equals("5050"),"Gradle task file mismatch");
+                require(!result.contains("single-use Daemon")&&!result.contains("Starting a Gradle Daemon"),"Unexpected daemon launch reported");
+                log.append("Verified task output file: 5050\nPOCKET_GRADLE_TASK_PASS\n");
+            }
+            private String projectBuild(File dir,String label,int expected,String... tasks) throws Exception {
+                List<String> args=new ArrayList<>(Arrays.asList("--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","-p",dir.getAbsolutePath()));
+                args.addAll(Arrays.asList(tasks));
+                String result=runChecked(label,true,expected,args.toArray(new String[0]));
+                require(!result.contains("single-use Daemon")&&!result.contains("Starting a Gradle Daemon"),"Unexpected daemon launch reported");
+                if(expected==0)require(result.contains("BUILD SUCCESSFUL"),label+" missing success marker");
+                return result;
+            }
+            private String verifyProjectJar(File jar,int value) throws Exception {
+                require(jar.isFile()&&jar.length()>0,"Missing generated JAR");
+                try(ZipFile z=new ZipFile(jar)) {
+                    for(String n:new String[]{"pocket/probe/Main.class","pocket/probe/Calculator.class","pocket/probe/Message.class","META-INF/MANIFEST.MF"})
+                        require(z.getEntry(n)!=null,"Missing JAR entry: "+n);
+                    java.util.jar.Manifest mf=new java.util.jar.Manifest(z.getInputStream(z.getEntry("META-INF/MANIFEST.MF")));
+                    require("pocket.probe.Main".equals(mf.getMainAttributes().getValue("Main-Class")),"JAR entry point mismatch");
+                }
+                String result=run("RUN GENERATED JAR ("+value+")",false,"-jar",jar.getAbsolutePath());
+                require(result.contains("POCKET_PROJECT_RESULT="+value+"\n")&&result.contains("Made on Mobile - Gradle Java Project"),"Incorrect JAR output");
+                String digest=hash(jar); log.append("JAR bytes: ").append(jar.length()).append("\nJAR SHA256: ").append(digest).append('\n');
+                return digest;
+            }
+            private void testProject() throws Exception {
+                File dir=new File(work,"java-project"), src=new File(dir,"src/main/java/pocket/probe");
+                require(src.mkdirs(),"Cannot create Java source directory");
+                copyAsset("project-settings.gradle",new File(dir,"settings.gradle"));
+                copyAsset("project-build.gradle",new File(dir,"build.gradle"));
+                copyAsset("project-gradle.properties",new File(dir,"gradle.properties"));
+                copyAsset("ProjectMain.java",new File(src,"Main.java"));
+                copyAsset("ProjectCalculator.java",new File(src,"Calculator.java"));
+                copyAsset("ProjectMessage.java",new File(src,"Message.java"));
+                File calculator=new File(src,"Calculator.java"), jar=new File(dir,"build/libs/pocket-project.jar");
+                String original=assetText("ProjectCalculator.java");
+                require(original.contains("return total;"),"Fixture source anchor missing");
+                String first=projectBuild(dir,"JAVA PLUGIN CLEAN BUILD",0,"clean","build");
+                require(first.contains("> Task :compileJava")&&!first.contains(":compileJava UP-TO-DATE"),"Java compilation not reported");
+                require(first.contains("> Task :jar")&&!first.contains(":jar UP-TO-DATE"),"JAR generation not reported");
+                String initialHash=verifyProjectJar(jar,5050);
+                log.append("POCKET_GRADLE_JAVA_BUILD_PASS\n");
+                String second=projectBuild(dir,"UNCHANGED PROJECT BUILD",0,"build");
+                require(second.contains(":compileJava UP-TO-DATE")&&second.contains(":jar UP-TO-DATE"),"Expected up-to-date tasks missing");
+                require(initialHash.equals(hash(jar)),"Unchanged build modified JAR");
+                log.append("POCKET_GRADLE_UP_TO_DATE_PASS\n");
+                String edited=original.replace("return total;","return total + 1;");
+                write(calculator,edited);
+                String third=projectBuild(dir,"SOURCE CHANGE BUILD",0,"build");
+                require(third.contains("> Task :compileJava")&&!third.contains(":compileJava UP-TO-DATE"),"Source edit did not trigger compilation");
+                require(!initialHash.equals(verifyProjectJar(jar,5051)),"Changed output JAR hash did not change");
+                log.append("POCKET_GRADLE_SOURCE_CHANGE_PASS\n");
+                try {
+                    write(calculator,original.replace("return total;","return pocketUndefinedSymbol;"));
+                    String rejected=projectBuild(dir,"EXPECTED JAVA COMPILER FAILURE",1,"compileJava");
+                    require(rejected.contains(":compileJava FAILED")&&rejected.contains("pocketUndefinedSymbol")&&rejected.contains("cannot find symbol"),"Expected compiler diagnostic missing");
+                    log.append("POCKET_GRADLE_COMPILER_ERROR_PASS (exit 1 expected)\n");
+                } finally { write(calculator,original); }
+                projectBuild(dir,"RECOVERY CLEAN BUILD",0,"clean","build");
+                require(initialHash.equals(verifyProjectJar(jar,5050)),"Recovered reproducible JAR hash mismatch");
+                log.append("POCKET_GRADLE_RECOVERY_PASS\nPOCKET_GRADLE_PROJECT_PASS\n");
+            }
+            private String run(String label,boolean gradle,String... args) throws Exception {
+                return runChecked(label,gradle,0,args);
+            }
+            private String runChecked(String label,boolean gradle,int expected,String... args) throws Exception {
+                File output=new File(work,"process.log");
+                String jvmArgs="-Xint -Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= -Djava.io.tmpdir="+file("tmp");
+                List<String> cmd=new ArrayList<>();cmd.add(launcher.getAbsolutePath());cmd.addAll(Arrays.asList(jvmArgs.split(" ")));
+                cmd.addAll(Arrays.asList("-Duser.home="+work,"-Djava.awt.headless=true","-Dorg.gradle.native=false","-Dorg.gradle.internal.instrumentation.agent=false","-Dorg.gradle.vfs.watch=false","-Dorg.gradle.daemon=false","-Dorg.gradle.jvmargs="+jvmArgs));
+                if(gradle)cmd.addAll(Arrays.asList("-jar",new File(gradleHome,"lib/gradle-gradle-cli-main-8.14.3.jar").getAbsolutePath(),"-g",gradleUserHome.getAbsolutePath()));
+                cmd.addAll(Arrays.asList(args));
+                ProcessBuilder pb=new ProcessBuilder(cmd).directory(work).redirectErrorStream(true).redirectOutput(output);
+                Map<String,String> env=pb.environment();env.put("JAVA_HOME",home.getAbsolutePath());env.put("POCKET_JAVA_HOME",home.getAbsolutePath());env.put("HOME",work.getAbsolutePath());env.put("TMPDIR",file("tmp"));env.put("GRADLE_USER_HOME",gradleUserHome.getAbsolutePath());env.put("LD_LIBRARY_PATH",nativeDir+":"+home+"/lib:"+home+"/lib/server");env.put("PATH",home+"/bin:/system/bin");
+                for(String k:new String[]{"JAVA_TOOL_OPTIONS","_JAVA_OPTIONS","JDK_JAVA_OPTIONS","CLASSPATH","GRADLE_OPTS","JAVA_OPTS"})env.remove(k);
+                log.append("\n--- ").append(label).append(" ---\n");
+                final String progress=log.toString()+"Running "+label+"...";
+                runOnUiThread(() -> {console.setText(progress); last=progress;});
+                long start=SystemClock.elapsedRealtime();Process proc=pb.start();int code=124;
+                try{proc.getOutputStream().close();if(proc.waitFor(600,TimeUnit.SECONDS))code=proc.exitValue();else {proc.destroyForcibly();proc.waitFor(5,TimeUnit.SECONDS);}}finally{if(proc.isAlive())proc.destroyForcibly();}
+                String text;try(InputStream in=new FileInputStream(output)){text=new String(readLimited(in,256*1024),java.nio.charset.StandardCharsets.UTF_8);}log.append(text).append("\nExit code: ").append(code).append("\nElapsed: ").append(SystemClock.elapsedRealtime()-start).append(" ms\n");require(code==expected,label+" unexpected exit code: "+code+" (expected "+expected+")");return text;
+            }
+            private String file(String n){return new File(work,n).getAbsolutePath();}
+            private String assetText(String n)throws Exception{try(InputStream in=getAssets().open(n)){return new String(readLimited(in,1024*1024),java.nio.charset.StandardCharsets.UTF_8);}}
+            private void copyAsset(String n,File dst)throws Exception{try(InputStream in=getAssets().open(n);OutputStream out=new FileOutputStream(dst)){byte[] b=new byte[65536];int k;while((k=in.read(b))!=-1)out.write(b,0,k);}}
+            private static byte[] readLimited(InputStream in,int max)throws IOException{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;while(out.size()<max&&(n=in.read(b,0,Math.min(b.length,max-out.size())))!=-1)out.write(b,0,n);return out.toByteArray();}
+            private static String hash(File f)throws Exception{MessageDigest m=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)m.update(b,0,n);}StringBuilder s=new StringBuilder();for(byte b:m.digest())s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
+            private static void require(boolean v,String msg)throws IOException{if(!v)throw new IOException(msg);}
+            private static void write(File f,String s)throws IOException{try(OutputStream o=new FileOutputStream(f)){o.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));}}
+            private static void remove(File f)throws IOException{if(!Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return;if(!Files.isSymbolicLink(f.toPath())&&f.isDirectory()){File[] children=f.listFiles();require(children!=null,"Cannot list "+f);for(File c:children)remove(c);}Files.delete(f.toPath());}
+        }
+        JAVA
+        cat > lab/PocketSocketProbe.java <<'SOCKETJAVA'
+        import java.net.*;
+        import java.util.Enumeration;
+        public class PocketSocketProbe {
+            public static void main(String[] args) throws Exception {
+                boolean ok=true;
+                try {
+                    Enumeration<NetworkInterface> interfaces=NetworkInterface.getNetworkInterfaces();
+                    int count=0;
+                    if(interfaces!=null) while(interfaces.hasMoreElements()) { interfaces.nextElement(); count++; }
+                    System.out.println("NetworkInterface enumeration: PASS; count="+count);
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                try(DatagramSocket socket=new DatagramSocket(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),0))) {
+                    System.out.println("IPv4 loopback UDP bind: PASS");
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                try(ServerSocket socket=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) {
+                    System.out.println("IPv4 loopback TCP bind: PASS");
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                if(!ok) System.exit(1);
+                System.out.println("POCKET_LOCAL_SOCKET_PROBE_PASS");
+            }
+        }
+        SOCKETJAVA
+        javac --release 8 -d lab/assets lab/PocketSocketProbe.java
+        cat > lab/assets/settings.gradle <<'SETTINGS'
+        rootProject.name = 'pocket-gradle-probe'
+        SETTINGS
+        cat > lab/assets/build.gradle <<'GRADLE'
+        tasks.register('pocketProbe') {
+            doLast {
+                int sum = (1..100).sum()
+                assert sum == 5050
+                File result = new File(project.buildDir, 'pocket-probe.txt')
+                result.parentFile.mkdirs()
+                result.text = sum.toString() + '\n'
+                println "POCKET_TASK_RESULT=${sum}"
+            }
+        }
+        GRADLE
+        cat > lab/AndroidManifest.xml <<'XML'
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.gradlelab.projectlab" android:versionCode="1" android:versionName="3C5B">
+          <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+          <uses-permission android:name="android.permission.INTERNET" />
+          <application android:label="Pocket Studio Gradle Project Lab" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
+            <activity android:name="com.pocketstudio.gradlelab.projectlab.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          </application>
+        </manifest>
+        XML
+        cat > lab/res/values/strings.xml <<'RES'
+        <resources><string name="app_name">Pocket Studio Gradle Project Lab</string></resources>
+        RES
+
+        cat > lab/assets/project-settings.gradle <<'FIXTURE0'
+        rootProject.name = 'pocket-project'
+        FIXTURE0
+
+        cat > lab/assets/project-build.gradle <<'FIXTURE1'
+        plugins { id 'java' }
+        version = '1.0'
+        tasks.withType(JavaCompile).configureEach {
+            options.release = 8
+            options.encoding = 'UTF-8'
+            options.fork = false
+            options.incremental = true
+        }
+        tasks.named('jar') {
+            archiveFileName = 'pocket-project.jar'
+            manifest { attributes('Main-Class': 'pocket.probe.Main') }
+            preserveFileTimestamps = false
+            reproducibleFileOrder = true
+        }
+        FIXTURE1
+
+        cat > lab/assets/project-gradle.properties <<'FIXTURE2'
+        org.gradle.java.installations.auto-detect=false
+        org.gradle.java.installations.auto-download=false
+        org.gradle.parallel=false
+        FIXTURE2
+
+        cat > lab/assets/ProjectMain.java <<'FIXTURE3'
+        package pocket.probe;
+        public final class Main {
+            public static void main(String[] args) {
+                System.out.println("POCKET_PROJECT_RESULT=" + Calculator.sum());
+                System.out.println(Message.label());
+            }
+        }
+        FIXTURE3
+
+        cat > lab/assets/ProjectCalculator.java <<'FIXTURE4'
+        package pocket.probe;
+        public final class Calculator {
+            public static int sum() {
+                int total = 0;
+                for (int i = 1; i <= 100; i++) total += i;
+                return total;
+            }
+        }
+        FIXTURE4
+
+        cat > lab/assets/ProjectMessage.java <<'FIXTURE5'
+        package pocket.probe;
+        public final class Message {
+            public static String label() { return "Made on Mobile - Gradle Java Project"; }
+        }
+        FIXTURE5
+    - name: 'Host smoke test: Gradle task, Java project, incremental build and recovery'
+      shell: bash
+      run: |
+        set -euo pipefail
+        java -cp lab/assets PocketSocketProbe | tee reports/host-socket-probe.txt
+        grep -F POCKET_LOCAL_SOCKET_PROBE_PASS reports/host-socket-probe.txt
+        mkdir -p host/project host/gradle-user-home host/tmp
+        cp lab/assets/{settings.gradle,build.gradle} host/project/
+        jar="$PWD/host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar"
+        home="$PWD/host/gradle-user-home"
+        opts=(-Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= "-Djava.io.tmpdir=$PWD/host/tmp")
+        common=(-Dorg.gradle.native=false -Dorg.gradle.internal.instrumentation.agent=false -Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false "-Dorg.gradle.jvmargs=${opts[*]}")
+        java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --version | tee reports/gradle-host-version.txt
+        grep -F 'Gradle 8.14.3' reports/gradle-host-version.txt
+        java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --offline --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace -p "$PWD/host/project" pocketProbe | tee reports/gradle-host-task.txt
+        grep -F 'BUILD SUCCESSFUL' reports/gradle-host-task.txt
+        grep -F 'POCKET_TASK_RESULT=5050' reports/gradle-host-task.txt
+        test "$(cat host/project/build/pocket-probe.txt)" = 5050
+
+        p="$PWD/host/java-project"
+        mkdir -p "$p/src/main/java/pocket/probe"
+        cp lab/assets/project-settings.gradle "$p/settings.gradle"
+        cp lab/assets/project-build.gradle "$p/build.gradle"
+        cp lab/assets/project-gradle.properties "$p/gradle.properties"
+        cp lab/assets/ProjectMain.java "$p/src/main/java/pocket/probe/Main.java"
+        cp lab/assets/ProjectCalculator.java "$p/src/main/java/pocket/probe/Calculator.java"
+        cp lab/assets/ProjectMessage.java "$p/src/main/java/pocket/probe/Message.java"
+        export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+        run_project() {
+          java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --offline --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace -p "$p" "$@"
+        }
+        run_project clean build | tee reports/host-project-clean.txt
+        grep -F 'BUILD SUCCESSFUL' reports/host-project-clean.txt
+        grep -F '> Task :compileJava' reports/host-project-clean.txt
+        grep -F '> Task :jar' reports/host-project-clean.txt
+        outjar="$p/build/libs/pocket-project.jar"
+        java -jar "$outjar" | tee reports/host-project-run.txt
+        grep -Fx POCKET_PROJECT_RESULT=5050 reports/host-project-run.txt
+        original=$(sha256sum "$outjar" | cut -d' ' -f1)
+        run_project build | tee reports/host-project-unchanged.txt
+        grep -F ':compileJava UP-TO-DATE' reports/host-project-unchanged.txt
+        grep -F ':jar UP-TO-DATE' reports/host-project-unchanged.txt
+        test "$original" = "$(sha256sum "$outjar" | cut -d' ' -f1)"
+        sed -i 's/return total;/return total + 1;/' "$p/src/main/java/pocket/probe/Calculator.java"
+        run_project build | tee reports/host-project-edited.txt
+        grep -F 'BUILD SUCCESSFUL' reports/host-project-edited.txt
+        ! grep -F ':compileJava UP-TO-DATE' reports/host-project-edited.txt
+        java -jar "$outjar" | tee reports/host-project-edited-run.txt
+        grep -Fx POCKET_PROJECT_RESULT=5051 reports/host-project-edited-run.txt
+        test "$original" != "$(sha256sum "$outjar" | cut -d' ' -f1)"
+        sed -i 's/return total + 1;/return pocketUndefinedSymbol;/' "$p/src/main/java/pocket/probe/Calculator.java"
+        set +e
+        run_project compileJava > reports/host-project-expected-error.txt 2>&1
+        code=$?
+        set -e
+        test "$code" = 1
+        grep -F ':compileJava FAILED' reports/host-project-expected-error.txt
+        grep -F 'cannot find symbol' reports/host-project-expected-error.txt
+        grep -F 'pocketUndefinedSymbol' reports/host-project-expected-error.txt
+        cp lab/assets/ProjectCalculator.java "$p/src/main/java/pocket/probe/Calculator.java"
+        run_project clean build | tee reports/host-project-recovered.txt
+        grep -F 'BUILD SUCCESSFUL' reports/host-project-recovered.txt
+        java -jar "$outjar" | tee reports/host-project-recovered-run.txt
+        grep -Fx POCKET_PROJECT_RESULT=5050 reports/host-project-recovered-run.txt
+        test "$original" = "$(sha256sum "$outjar" | cut -d' ' -f1)"
+        printf '%s\n' POCKET_GRADLE_PROJECT_HOST_PASS | tee reports/host-project-pass.txt
+    - name: Build sign and verify Gradle Lab APK
+      shell: bash
+      run: |
+        set -euo pipefail
+        "$BUILD_TOOLS/aapt2" compile --dir lab/res -o lab/compiled.zip
+        "$BUILD_TOOLS/aapt2" link -o lab/base.apk -I "$ANDROID_JAR" --manifest lab/AndroidManifest.xml -A lab/assets lab/compiled.zip
+        javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/gradlelab/projectlab/MainActivity.java
+        mapfile -t classes < <(find lab/classes -name '*.class' -type f | sort)
+        test "${#classes[@]}" -gt 0
+        "$BUILD_TOOLS/d8" --min-api 30 --lib "$ANDROID_JAR" --output lab/dex "${classes[@]}"
+        python3 - <<'PYCODE'
+        from zipfile import ZipFile, ZIP_STORED
+        from pathlib import Path
+        with ZipFile('lab/base.apk','a') as z:
+            z.write('lab/dex/classes.dex','classes.dex',compress_type=ZIP_STORED)
+            for p in sorted(Path('lab/native').glob('*.so')): z.write(p,'lib/arm64-v8a/'+p.name,compress_type=ZIP_STORED)
+        PYCODE
+        "$BUILD_TOOLS/zipalign" -P 16 -f 4 lab/base.apk lab/aligned.apk
+        keytool -genkeypair -keystore lab/test-key.jks -storepass android -keypass android -alias pockettest -dname 'CN=Pocket Studio Gradle Lab Test' -keyalg RSA -keysize 2048 -validity 3650 -storetype JKS -noprompt
+        apk=output/PocketStudio-Phase3C5B-GradleProjectLab.apk
+        "$BUILD_TOOLS/apksigner" sign --ks lab/test-key.jks --ks-pass pass:android --key-pass pass:android --out "$apk" lab/aligned.apk
+        "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" | tee reports/signing.txt
+        "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+        "$BUILD_TOOLS/aapt" dump permissions "$apk" | tee reports/permissions.txt
+        grep -F android.permission.INTERNET reports/permissions.txt
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        from zipfile import ZipFile
+        import hashlib
+        with ZipFile('output/PocketStudio-Phase3C5B-GradleProjectLab.apk') as z:
+            assert z.testzip() is None
+            assert 'classes.dex' in z.namelist()
+            for p in Path('lab/native').glob('*.so'): assert hashlib.sha256(z.read('lib/arm64-v8a/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
+            for p in Path('lab/assets').iterdir(): assert hashlib.sha256(z.read('assets/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
+        print('APK native libraries and assets match source bytes')
+        PYCODE
+        sha256sum "$apk" > reports/SHA256SUMS.txt
+    - name: Upload APK only
+      uses: actions/upload-artifact@v4
+      with:
+        name: PocketStudio-Phase3C5B-GradleProjectLab-APK
+        path: output/PocketStudio-Phase3C5B-GradleProjectLab.apk
+        if-no-files-found: error
+        retention-days: 7
+    - name: Upload separate verification reports
+      uses: actions/upload-artifact@v4
+      with:
+        name: PocketStudio-Phase3C5B-Reports
+        path: reports/
+        if-no-files-found: error
+        retention-days: 7
