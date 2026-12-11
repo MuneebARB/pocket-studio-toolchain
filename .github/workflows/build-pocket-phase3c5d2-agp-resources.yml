@@ -1,0 +1,1176 @@
+name: Pocket Studio - Phase 3C5D2 AGP Resource Integration Lab
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build-gradle-lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - name: Retrieve mobile-tested JDK and Gradle from Phase 3C5C
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16461694635/zip" -o java.zip
+        echo 'e561625ac2a93c581c20823d4ea2f2dd282569a04bc38be25c309ab5fce26011  java.zip' | sha256sum -c -
+        mkdir -p lab/assets lab/native lab/src/com/pocketstudio/gradlelab/agpresourcelab lab/res/values lab/classes lab/dex output reports
+        python3 - <<'PYCODE'
+        from zipfile import ZipFile
+        from pathlib import Path
+        import hashlib, io, re
+        with ZipFile('java.zip') as outer:
+            names=[n for n in outer.namelist() if n.endswith('/PocketStudio-Phase3C5C-MavenLab.apk') or n=='PocketStudio-Phase3C5C-MavenLab.apk']
+            assert len(names)==1,names
+            raw=outer.read(names[0]); Path('reports/java-apk-sha256.txt').write_text(hashlib.sha256(raw).hexdigest()+'\n')
+            with ZipFile(io.BytesIO(raw)) as apk:
+                for name in ('pocket-java-runtime.zip','pocket-java-links.txt','pocket-java-native-sha256.txt','gradle-8.14.3-bin.zip'):
+                    Path('lab/assets',name).write_bytes(apk.read('assets/'+name))
+                for line in Path('lab/assets/pocket-java-native-sha256.txt').read_text().splitlines():
+                    digest,name=line.split('  ',1)
+                    assert re.fullmatch(r'lib[A-Za-z0-9_.+-]+\.so',name)
+                    data=apk.read('lib/arm64-v8a/'+name)
+                    assert hashlib.sha256(data).hexdigest()==digest,name
+                    assert data[:4]==b'\x7fELF' and int.from_bytes(data[18:20],'little')==183,name
+                    Path('lab/native',name).write_bytes(data)
+                assert Path('lab/native/libpocket_java.so').is_file()
+                assert Path('lab/native/libjvm.so').is_file()
+        print('Previously tested JDK and Gradle distribution extracted')
+        PYCODE
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Retrieve mobile-tested ARM64 AAPT2 from Phase 3C3
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-pocket-phase3c3-aapt2.yml/runs?status=success&per_page=30" --jq '.workflow_runs[0].id')
+        test -n "$run_id" && test "$run_id" != null
+        artifact_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts?per_page=100" --jq '.artifacts[] | select(.name=="PocketStudio-Phase3C3-ResourceLab-APK" and .expired==false) | .id')
+        test -n "$artifact_id"
+        curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" -o resource-lab.zip
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        from zipfile import ZipFile
+        from io import BytesIO
+        import hashlib
+        expected='2631807da8521ee07e8c9dc42bcfd12a3d53f703170ec0725058cbfdcd1748b4'
+        with ZipFile('resource-lab.zip') as z:
+            names=[n for n in z.namelist() if n.split('/')[-1]=='PocketStudio-Phase3C3-ResourceLab.apk']
+            assert len(names)==1,names
+            with ZipFile(BytesIO(z.read(names[0]))) as apk:
+                data=apk.read('lib/arm64-v8a/libpocket_aapt2.so')
+                assert hashlib.sha256(data).hexdigest()==expected,'AAPT2 differs from mobile-tested binary'
+                assert data[:4]==b'\x7fELF' and int.from_bytes(data[18:20],'little')==183
+                Path('lab/native/libpocket_aapt2.so').write_bytes(data)
+                Path('lab/assets/aapt2-sha256.txt').write_text(expected+'\n')
+                for n in ['source-lock.txt','provenance.txt','elf-report.txt']:
+                    Path('reports','aapt2-'+n).write_bytes(apk.read('assets/provenance/'+n))
+            for n in z.namelist():
+                if n.startswith('notices/') and not n.endswith('/'):
+                    rel=Path(n); assert '..' not in rel.parts
+                    dst=Path('reports/aapt2-notices',*rel.parts[1:]); dst.parent.mkdir(parents=True,exist_ok=True); dst.write_bytes(z.read(n))
+        print('POCKET_AAPT2_ARTIFACT_SHA256_PASS')
+        PYCODE
+    - name: Verify reused official Gradle distribution and prepare Android SDK
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+        "$sdk/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+        bt="$sdk/build-tools/36.0.0"
+        printf 'BUILD_TOOLS=%s\nANDROID_JAR=%s\n' "$bt" "$sdk/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+        echo 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  lab/assets/gradle-8.14.3-bin.zip' | sha256sum -c -
+        mkdir -p host/gradle
+        unzip -q lab/assets/gradle-8.14.3-bin.zip -d host/gradle
+        test -f host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar
+        printf '%s\n' 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle-8.14.3-bin.zip' > reports/gradle-distribution-sha256.txt
+        cp host/gradle/gradle-8.14.3/LICENSE reports/gradle-LICENSE.txt
+        if test -f host/gradle/gradle-8.14.3/NOTICE; then cp host/gradle/gradle-8.14.3/NOTICE reports/gradle-NOTICE.txt; fi
+    - name: Generate standalone Gradle Project Lab with verified fixtures
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > lab/src/com/pocketstudio/gradlelab/agpresourcelab/MainActivity.java <<'JAVA'
+        package com.pocketstudio.gradlelab.agpresourcelab;
+
+        import android.app.Activity;
+        import android.os.Bundle;
+        import android.os.Build;
+        import android.os.SystemClock;
+        import android.content.ClipboardManager;
+        import android.content.ClipData;
+        import android.graphics.Color;
+        import android.widget.*;
+        import android.system.Os;
+        import java.io.*;
+        import java.nio.ByteBuffer;
+        import java.nio.ByteOrder;
+        import java.nio.file.Files;
+        import java.security.MessageDigest;
+        import java.util.*;
+        import java.util.concurrent.TimeUnit;
+        import java.util.zip.*;
+
+        public class MainActivity extends Activity {
+            private TextView console, status;
+            private Button versions, probe, project, onlineMaven, offlineMaven;
+            private boolean mavenActive, agpActive;
+            private Button onlineAgp, offlineAgp, resourceAgp;
+            private File agpSdk;
+            private String last = "Ready. Enable airplane mode, disable Wi-Fi, then run OFFLINE AGP RESOURCE BUILD. Verified AGP cache included.";
+            private final StringBuilder log = new StringBuilder();
+            private File home, nativeDir, work, launcher, gradleHome, gradleUserHome;
+            private static final String GRADLE_SHA="bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531";
+            @Override public void onCreate(Bundle state) {
+                super.onCreate(state);
+                getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                LinearLayout root = new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24); root.setBackgroundColor(0xff101817);
+                TextView title = new TextView(this); title.setText("Pocket Studio | AGP Resource Lab"); title.setTextSize(26); title.setTextColor(Color.WHITE); root.addView(title);
+                TextView sub = new TextView(this); sub.setText("PHASE 3C5D2 • AGP 8.10.1\nAndroid API " + Build.VERSION.SDK_INT + " • " + Arrays.toString(Build.SUPPORTED_ABIS)); sub.setTextColor(0xff80cbc4); root.addView(sub);
+                TextView notice=new TextView(this); notice.setText("AGP cache included. Airplane mode ON, Wi-Fi OFF. Resource tasks only; no DEX/APK build. Run trusted code only."); notice.setTextColor(0xffdddddd); root.addView(notice);
+                resourceAgp=new Button(this); resourceAgp.setText("Run offline AGP resource build"); root.addView(resourceAgp);
+                Button more=new Button(this); more.setText("Show previous tests"); root.addView(more);
+                LinearLayout previous=new LinearLayout(this); previous.setOrientation(1); previous.setVisibility(android.view.View.GONE); root.addView(previous);
+                more.setOnClickListener(v -> {boolean show=previous.getVisibility()!=android.view.View.VISIBLE; previous.setVisibility(show?android.view.View.VISIBLE:android.view.View.GONE); more.setText(show?"Hide previous tests":"Show previous tests");});
+                versions = new Button(this); versions.setText("Check Gradle version"); previous.addView(versions);
+                probe = new Button(this); probe.setText("Run offline Gradle task"); previous.addView(probe);
+                project = new Button(this); project.setText("Run offline Java project build"); previous.addView(project);
+                onlineMaven = new Button(this); onlineMaven.setText("Run online Maven build"); previous.addView(onlineMaven);
+                offlineMaven = new Button(this); offlineMaven.setText("Run offline Maven build"); previous.addView(offlineMaven);
+                LinearLayout agpRow=new LinearLayout(this); agpRow.setOrientation(0);
+                onlineAgp=new Button(this); onlineAgp.setText("Online AGP config"); agpRow.addView(onlineAgp,new LinearLayout.LayoutParams(0,-2,1));
+                offlineAgp=new Button(this); offlineAgp.setText("Offline AGP config"); agpRow.addView(offlineAgp,new LinearLayout.LayoutParams(0,-2,1)); previous.addView(agpRow);
+                Button copy = new Button(this); copy.setText("Copy diagnostics"); root.addView(copy);
+                status = new TextView(this); status.setTextSize(20); status.setTextColor(0xff80cbc4); root.addView(status);
+                ScrollView sc = new ScrollView(this); console = new TextView(this); console.setTextColor(Color.WHITE); console.setTextSize(13); console.setTypeface(android.graphics.Typeface.MONOSPACE); console.setPadding(12,12,12,12); console.setBackgroundColor(0xff090f0e); console.setTextIsSelectable(true); console.setText(last); sc.addView(console); root.addView(sc,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root);
+                root.setOnApplyWindowInsetsListener((v,insets) -> {
+                    android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                    v.setPadding(24+bars.left,24+bars.top,24+bars.right,24+bars.bottom);
+                    return insets;
+                });
+                root.requestApplyInsets();
+                versions.setOnClickListener(v -> start(0)); probe.setOnClickListener(v -> start(1)); project.setOnClickListener(v -> start(2)); onlineMaven.setOnClickListener(v -> start(3)); offlineMaven.setOnClickListener(v -> start(4)); onlineAgp.setOnClickListener(v -> start(5)); offlineAgp.setOnClickListener(v -> start(6)); resourceAgp.setOnClickListener(v -> start(7));
+                copy.setOnClickListener(v -> ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Gradle diagnostics",last)));
+            }
+            private void start(int mode) {
+                versions.setEnabled(false); probe.setEnabled(false); project.setEnabled(false); onlineMaven.setEnabled(false); offlineMaven.setEnabled(false); onlineAgp.setEnabled(false); offlineAgp.setEnabled(false); resourceAgp.setEnabled(false); status.setText("RUNNING"); console.setText("Preparing JDK and Gradle. Running local tools...");
+                new Thread(() -> {
+                    boolean pass=false; log.setLength(0);
+                    log.append("POCKET AGP RESOURCE LAB 3C5D2\nAndroid API: ").append(Build.VERSION.SDK_INT).append("\nABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
+                    try { mavenActive=false; agpActive=false; prepare(); if(mode>=5) { test(false); testAgp(mode>=6,mode==7); } else if(mode>=3) { test(false); testMaven(mode==4); } else { test(mode != 0); if(mode == 2) testProject(); } pass=true; } catch (Throwable e) { StringWriter trace=new StringWriter(); e.printStackTrace(new PrintWriter(trace)); log.append("\nFAIL: ").append(trace.toString()).append('\n'); }
+                    final boolean ok=pass; final String report=log.toString();
+                    runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?"PASS":"FAIL"); status.setTextColor(ok?0xff69dfa4:0xffef7777); versions.setEnabled(true); probe.setEnabled(true); project.setEnabled(true); onlineMaven.setEnabled(true); offlineMaven.setEnabled(true); onlineAgp.setEnabled(true); offlineAgp.setEnabled(true); resourceAgp.setEnabled(true); });
+                },"gradle-probe").start();
+            }
+            private void prepare() throws Exception {
+                home=new File(getFilesDir(),"pocket-jdk-3c1b").getCanonicalFile(); nativeDir=new File(getApplicationInfo().nativeLibraryDir); launcher=new File(nativeDir,"libpocket_java.so");
+                File marker=new File(home,".ready");
+                if (!marker.isFile()) {
+                    require(getFilesDir().getUsableSpace()>800L*1024*1024,"Need 800 MiB free for initial runtime and Gradle extraction");
+                    remove(home); require(home.mkdirs(),"Cannot create JDK directory");
+                    String prefix=home.getCanonicalPath()+File.separator; long total=0; int count=0;
+                    try (ZipInputStream zip=new ZipInputStream(getAssets().open("pocket-java-runtime.zip"))) {
+                        for (ZipEntry e; (e=zip.getNextEntry())!=null;) {
+                            File dst=new File(home,e.getName()); require(dst.getCanonicalPath().startsWith(prefix),"Invalid JDK entry"); require(++count<=12000,"Too many JDK entries");
+                            if(e.isDirectory()) dst.mkdirs(); else { dst.getParentFile().mkdirs(); try(OutputStream o=new FileOutputStream(dst)){ byte[] b=new byte[65536]; int n; while((n=zip.read(b))!=-1){total+=n;require(total<=420L*1024*1024,"JDK extraction limit");o.write(b,0,n);} } }
+                            zip.closeEntry();
+                        }
+                    }
+                    require(new File(home,"lib/modules").isFile(),"Missing runtime modules"); write(marker,"3c5a\n");
+                }
+                // Recreate aliases pointing exclusively to installed native files.
+                for(String line:assetText("pocket-java-native-sha256.txt").split("\n")){
+                    if(line.trim().isEmpty())continue; String[] f=line.split("  ",2); require(f.length==2 && f[1].matches("lib[A-Za-z0-9_.+-]+[.]so"),"Invalid native hash entry");
+                    require(hash(new File(nativeDir,f[1])).equals(f[0]),"Native hash mismatch: "+f[1]);
+                }
+                for(String line:assetText("pocket-java-links.txt").split("\n")){
+                    if(line.trim().isEmpty())continue; String[] f=line.split("\t",-1);
+                    require(f.length==2 && f[0].matches("(bin|lib)(/[A-Za-z0-9_.+-]+)+") && f[1].matches("lib[A-Za-z0-9_.+-]+[.]so"),"Invalid JDK alias");
+                    for(String x:f[0].split("/"))require(!x.equals(".")&&!x.equals(".."),"Invalid alias path");
+                    File target=new File(nativeDir,f[1]), alias=new File(home,f[0]); require(target.isFile(),"Missing "+target); alias.getParentFile().mkdirs(); Files.deleteIfExists(alias.toPath()); Os.symlink(target.getAbsolutePath(),alias.getAbsolutePath());
+                }
+                require(launcher.canExecute() && new File(home,"lib/server/libjvm.so").isFile(),"Java runtime missing");
+                work=new File(getFilesDir(),"gradle-probe-work"); remove(work); require(work.mkdirs(),"Cannot create work directory");
+                require(new File(work,"tmp").mkdirs(),"Cannot create temp directory");
+                gradleUserHome=new File(work,"gradle-user-home"); require(gradleUserHome.mkdirs(),"Cannot create Gradle user home");
+                File dist=new File(getFilesDir(),"gradle-dist-8.14.3");
+                gradleHome=new File(dist,"gradle-8.14.3");
+                File ready=new File(dist,".ready");
+                File gradleJar=new File(gradleHome,"lib/gradle-gradle-cli-main-8.14.3.jar");
+                if(!ready.isFile() || !gradleJar.isFile()) {
+                    require(getFilesDir().getUsableSpace()>400L*1024*1024,"Need 400 MiB free for Gradle extraction");
+                    remove(dist); require(dist.mkdirs(),"Cannot create Gradle distribution directory");
+                    // Hash the official archive before extracting any entries. No shell execution.
+                    MessageDigest md=MessageDigest.getInstance("SHA-256");
+                    try(InputStream in=getAssets().open("gradle-8.14.3-bin.zip")) { byte[] b=new byte[65536]; int n; while((n=in.read(b))!=-1)md.update(b,0,n); }
+                    StringBuilder actual=new StringBuilder();for(byte b:md.digest())actual.append(String.format(Locale.ROOT,"%02x",b&255));
+                    require(GRADLE_SHA.equals(actual.toString()),"Gradle distribution SHA256 mismatch");
+                    String prefix=dist.getCanonicalPath()+File.separator; long total=0; int count=0;
+                    try(ZipInputStream zip=new ZipInputStream(getAssets().open("gradle-8.14.3-bin.zip"))) {
+                        for(ZipEntry e;(e=zip.getNextEntry())!=null;) {
+                            require(++count<=10000,"Too many Gradle entries");
+                            File dst=new File(dist,e.getName()); require(dst.getCanonicalPath().startsWith(prefix),"Invalid Gradle entry");
+                            if(e.isDirectory()) dst.mkdirs(); else { dst.getParentFile().mkdirs(); try(OutputStream out=new FileOutputStream(dst)){byte[] b=new byte[65536];int n;while((n=zip.read(b))!=-1){total+=n;require(total<=400L*1024*1024,"Gradle extraction limit");out.write(b,0,n);}} }
+                            zip.closeEntry();
+                        }
+                    }
+                    require(gradleJar.isFile(),"Missing Gradle launcher JAR");write(ready,GRADLE_SHA+"\n");
+                }
+                require(new File(gradleHome,"LICENSE").isFile(),"Gradle license missing");
+                log.append("Java native hashes verified\nGradle archive pinned SHA256: ").append(GRADLE_SHA).append("\nGradle home: ").append(gradleHome).append("\n");
+                for(String n:new String[]{"settings.gradle","build.gradle"})copyAsset(n,new File(work,n));
+            }
+            private void test(boolean full) throws Exception {
+                run("JAVA VERSION",false,"-version");
+                String version=run("GRADLE VERSION",true,"--version");
+                require(version.contains("Gradle 8.14.3"),"Unexpected Gradle version");
+                log.append("POCKET_GRADLE_VERSION_PASS\n");
+                if(!full)return;
+                // Diagnose the exact failing JDK networking layer, then still run the real Gradle test.
+                File socketProbe=new File(work,"PocketSocketProbe.class"); copyAsset("PocketSocketProbe.class",socketProbe);
+                try { run("LOCAL SOCKET DIAGNOSTICS",false,"-cp",work.getAbsolutePath(),"PocketSocketProbe"); } catch(Exception e) { log.append("Socket diagnostic failed; continuing to actual Gradle task: ").append(e).append('\n'); }
+                String result=run("OFFLINE GRADLE TASK",true,"--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","-p",work.getAbsolutePath(),"pocketProbe");
+                File marker=new File(work,"build/pocket-probe.txt");
+                require(result.contains("BUILD SUCCESSFUL")&&result.contains("POCKET_TASK_RESULT=5050"),"Gradle task output missing");
+                require(marker.isFile()&&new String(Files.readAllBytes(marker.toPath()),java.nio.charset.StandardCharsets.UTF_8).trim().equals("5050"),"Gradle task file mismatch");
+                require(!result.contains("single-use Daemon")&&!result.contains("Starting a Gradle Daemon"),"Unexpected daemon launch reported");
+                log.append("Verified task output file: 5050\nPOCKET_GRADLE_TASK_PASS\n");
+            }
+            private String projectBuild(File dir,String label,int expected,String... tasks) throws Exception {
+                List<String> args=new ArrayList<>(Arrays.asList("--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","--info","-p",dir.getAbsolutePath()));
+                args.addAll(Arrays.asList(tasks));
+                String result=runChecked(label,true,expected,args.toArray(new String[0]));
+                require(!result.contains("single-use Daemon")&&!result.contains("Starting a Gradle Daemon"),"Unexpected daemon launch reported");
+                if(expected==0)require(result.contains("BUILD SUCCESSFUL"),label+" missing success marker");
+                if(result.contains("> Task :compileJava") && !result.contains(":compileJava UP-TO-DATE") && !result.contains(":compileJava NO-SOURCE")) {
+                    require(result.contains("Compilation mode: in-process compilation"),label+" did not use the Gradle in-process compiler");
+                    require(result.contains("POCKET_COMPILER_PREFLIGHT_PASS"),label+" missing compiler preflight");
+                }
+                require(!result.contains("Starting process 'Gradle Worker Daemon"),label+" unexpectedly launched a compiler worker");
+                return result;
+            }
+            private String verifyProjectJar(File jar,int value) throws Exception {
+                require(jar.isFile()&&jar.length()>0,"Missing generated JAR");
+                try(ZipFile z=new ZipFile(jar)) {
+                    for(String n:new String[]{"pocket/probe/Main.class","pocket/probe/Calculator.class","pocket/probe/Message.class","META-INF/MANIFEST.MF"})
+                        require(z.getEntry(n)!=null,"Missing JAR entry: "+n);
+                    java.util.jar.Manifest mf=new java.util.jar.Manifest(z.getInputStream(z.getEntry("META-INF/MANIFEST.MF")));
+                    require("pocket.probe.Main".equals(mf.getMainAttributes().getValue("Main-Class")),"JAR entry point mismatch");
+                }
+                String result=run("RUN GENERATED JAR ("+value+")",false,"-jar",jar.getAbsolutePath());
+                require(result.contains("POCKET_PROJECT_RESULT="+value+"\n")&&result.contains("Made on Mobile - Gradle Java Project"),"Incorrect JAR output");
+                String digest=hash(jar); log.append("JAR bytes: ").append(jar.length()).append("\nJAR SHA256: ").append(digest).append('\n');
+                return digest;
+            }
+            private void testProject() throws Exception {
+                File dir=new File(work,"java-project"), src=new File(dir,"src/main/java/pocket/probe");
+                require(src.mkdirs(),"Cannot create Java source directory");
+                copyAsset("project-settings.gradle",new File(dir,"settings.gradle"));
+                copyAsset("project-build.gradle",new File(dir,"build.gradle"));
+                copyAsset("project-gradle.properties",new File(dir,"gradle.properties"));
+                copyAsset("ProjectMain.java",new File(src,"Main.java"));
+                copyAsset("ProjectCalculator.java",new File(src,"Calculator.java"));
+                copyAsset("ProjectMessage.java",new File(src,"Message.java"));
+                File calculator=new File(src,"Calculator.java"), jar=new File(dir,"build/libs/pocket-project.jar");
+                String original=assetText("ProjectCalculator.java");
+                require(original.contains("return total;"),"Fixture source anchor missing");
+                String first=projectBuild(dir,"JAVA PLUGIN CLEAN BUILD",0,"clean","build");
+                require(first.contains("> Task :compileJava")&&!first.contains(":compileJava UP-TO-DATE"),"Java compilation not reported");
+                require(first.contains("> Task :jar")&&!first.contains(":jar UP-TO-DATE"),"JAR generation not reported");
+                String initialHash=verifyProjectJar(jar,5050);
+                log.append("POCKET_GRADLE_JAVA_BUILD_PASS\n");
+                String second=projectBuild(dir,"UNCHANGED PROJECT BUILD",0,"build");
+                require(second.contains(":compileJava UP-TO-DATE")&&second.contains(":jar UP-TO-DATE"),"Expected up-to-date tasks missing");
+                require(initialHash.equals(hash(jar)),"Unchanged build modified JAR");
+                log.append("POCKET_GRADLE_UP_TO_DATE_PASS\n");
+                String edited=original.replace("return total;","return total + 1;");
+                write(calculator,edited);
+                String third=projectBuild(dir,"SOURCE CHANGE BUILD",0,"build");
+                require(third.contains("> Task :compileJava")&&!third.contains(":compileJava UP-TO-DATE"),"Source edit did not trigger compilation");
+                require(!initialHash.equals(verifyProjectJar(jar,5051)),"Changed output JAR hash did not change");
+                log.append("POCKET_GRADLE_SOURCE_CHANGE_PASS\n");
+                try {
+                    write(calculator,original.replace("return total;","return pocketUndefinedSymbol;"));
+                    String rejected=projectBuild(dir,"EXPECTED JAVA COMPILER FAILURE",1,"compileJava");
+                    require(rejected.contains(":compileJava FAILED")&&rejected.contains("pocketUndefinedSymbol")&&rejected.contains("cannot find symbol"),"Expected compiler diagnostic missing");
+                    log.append("POCKET_GRADLE_COMPILER_ERROR_PASS (exit 1 expected)\n");
+                } finally { write(calculator,original); }
+                projectBuild(dir,"RECOVERY CLEAN BUILD",0,"clean","build");
+                require(initialHash.equals(verifyProjectJar(jar,5050)),"Recovered reproducible JAR hash mismatch");
+                log.append("POCKET_GRADLE_RECOVERY_PASS\nPOCKET_GRADLE_PROJECT_PASS\n");
+            }
+            private void testMaven(boolean offline) throws Exception {
+                mavenActive=true;
+                File cache=new File(getFilesDir(),"maven-cache-v1").getCanonicalFile();
+                File ready=new File(cache,"pocket-maven-ready.txt");
+                if(!offline) {
+                    remove(cache); require(cache.mkdirs(),"Cannot create fresh Maven cache");
+                    log.append("Fresh Maven cache created; no dependency JARs bundled\n");
+                } else {
+                    require(ready.isFile(),"Run successful online Maven build first; offline cache is not ready");
+                    log.append("Reusing persistent Maven cache from online build\n");
+                }
+                gradleUserHome=cache;
+                File trust=new File(work,"maven-cacerts"); copyAsset("maven-cacerts",trust);
+                log.append("TLS truststore SHA256: ").append(hash(trust)).append('\n');
+                File dir=new File(work,"maven-project"), src=new File(dir,"src/main/java/pocket/maven"), verification=new File(dir,"gradle");
+                require(src.mkdirs()&&verification.mkdirs(),"Cannot create Maven fixture");
+                copyAsset("maven-settings.gradle",new File(dir,"settings.gradle"));
+                copyAsset("maven-build.gradle",new File(dir,"build.gradle"));
+                copyAsset("project-gradle.properties",new File(dir,"gradle.properties"));
+                copyAsset("MavenMain.java",new File(src,"Main.java"));
+                File metadata=new File(verification,"verification-metadata.xml"); copyAsset("maven-verification.xml",metadata);
+                log.append("Strict dependency verification metadata SHA256: ").append(hash(metadata)).append('\n');
+                log.append("Repositories: Maven Central + Google Maven (HTTPS)\n");
+                List<String> args=new ArrayList<>(Arrays.asList("--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","--info","--dependency-verification=strict","-p",dir.getAbsolutePath()));
+                if(offline)args.add("--offline");
+                args.addAll(Arrays.asList("clean","build","pocketClasspath"));
+                String result=runChecked(offline?"OFFLINE MAVEN CLEAN BUILD":"ONLINE MAVEN CLEAN BUILD",true,0,args.toArray(new String[0]));
+                require(result.contains("BUILD SUCCESSFUL")&&result.contains("Compilation mode: in-process compilation")&&result.contains("POCKET_COMPILER_PREFLIGHT_PASS"),"Maven build did not complete with in-process compiler");
+                require(!result.contains("Starting process 'Gradle Worker Daemon")&&!result.contains("single-use Daemon"),"Unexpected Gradle subprocess");
+                for(String coordinate:new String[]{"org.apache.commons:commons-text:1.12.0","org.apache.commons:commons-lang3:3.14.0","androidx.annotation:annotation:1.3.0"})
+                    require(result.contains("POCKET_RESOLVED="+coordinate),"Missing resolved dependency "+coordinate);
+                if(!offline) {
+                    require(result.contains("https://repo.maven.apache.org/maven2/")&&result.contains("https://dl.google.com/dl/android/maven2/"),"Fresh online downloads from both repositories not reported");
+                } else require(!result.contains("Downloading https://"),"Unexpected download reported in offline mode");
+                File jar=new File(dir,"build/libs/pocket-maven.jar"); require(jar.isFile(),"Missing Maven project JAR");
+                List<String> paths=Files.readAllLines(new File(dir,"build/pocket-classpath.txt").toPath(),java.nio.charset.StandardCharsets.UTF_8);
+                Set<String> wanted=new HashSet<>(Arrays.asList("commons-text-1.12.0.jar","commons-lang3-3.14.0.jar","annotation-1.3.0.jar"));
+                List<String> classpath=new ArrayList<>(); classpath.add(jar.getCanonicalPath());
+                StringBuilder fingerprint=new StringBuilder();
+                for(String path:paths) {
+                    File f=new File(path).getCanonicalFile(); require(f.isFile()&&f.getPath().startsWith(cache.getCanonicalPath()+File.separator),"Dependency is not from Gradle cache: "+path);
+                    require(wanted.remove(f.getName()),"Unexpected or duplicate runtime dependency: "+f.getName());
+                    String digest=hash(f); classpath.add(f.getPath()); log.append("Verified cached JAR: ").append(f.getName()).append(" SHA256: ").append(digest).append('\n');
+                    fingerprint.append(f.getName()).append(' ').append(digest).append('\n');
+                }
+                require(wanted.isEmpty(),"Missing runtime JARs: "+wanted);
+                String execution=run("RUN MAVEN PROJECT",false,"-cp",String.join(File.pathSeparator,classpath),"pocket.maven.Main");
+                require(execution.contains("POCKET_TEXT=&lt;Pocket&gt;")&&execution.contains("POCKET_TRANSITIVE=tekcoP")&&execution.contains("POCKET_GOOGLE=androidx.annotation.NonNull")&&execution.contains("POCKET_MAVEN_RUNTIME_PASS"),"Dependency runtime output mismatch");
+                log.append("POCKET_MAVEN_TRANSITIVE_PASS\nPOCKET_GOOGLE_MAVEN_PASS\nPOCKET_MAVEN_INTEGRITY_PASS\n");
+                // Sorted fingerprint permits stable comparison across independent invocations.
+                List<String> lines=new ArrayList<>(Arrays.asList(fingerprint.toString().trim().split("\\n"))); Collections.sort(lines);
+                String stable=String.join("\n",lines)+"\n";
+                if(!offline) {
+                    write(ready,stable); log.append("POCKET_MAVEN_ONLINE_PASS\n");
+                    log.append("Turn airplane mode ON and Wi-Fi OFF, then run offline Maven build.\n");
+                } else {
+                    require(stable.equals(new String(Files.readAllBytes(ready.toPath()),java.nio.charset.StandardCharsets.UTF_8)),"Cached artifact hashes changed since online build");
+                    log.append("POCKET_MAVEN_OFFLINE_CACHE_PASS\n");
+                    File missing=new File(work,"missing-project"); require(missing.mkdirs(),"Cannot create missing dependency fixture");
+                    copyAsset("maven-settings.gradle",new File(missing,"settings.gradle")); copyAsset("maven-missing.gradle",new File(missing,"build.gradle"));
+                    String failure=runChecked("EXPECTED OFFLINE MISSING DEPENDENCY",true,1,"--offline","--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","-p",missing.getAbsolutePath(),"pocketMissing");
+                    require(failure.contains("commons-text:1.11.0")&&failure.contains("No cached version")&&failure.contains("offline mode"),"Wrong failure; expected missing offline dependency");
+                    log.append("POCKET_MAVEN_MISSING_DEPENDENCY_PASS (exit 1 expected)\nPOCKET_MAVEN_PHASE_PASS\n");
+                }
+            }
+            private File prepareAgpSdk() throws Exception {
+                File sdk=new File(getFilesDir(),"agp-sdk36-resources").getCanonicalFile();
+                File jar=new File(sdk,"platforms/android-36/android.jar");
+                String expected=assetText("agp-sdk36-sha256.txt").trim();
+                require(expected.matches("[0-9a-f]{64}"),"Invalid platform archive digest");
+                File ready=new File(sdk,".ready");
+                if(!ready.isFile() || !jar.isFile() || !expected.equals(new String(Files.readAllBytes(ready.toPath()),java.nio.charset.StandardCharsets.UTF_8).trim())) {
+                    require(getFilesDir().getUsableSpace()>400L*1024*1024,"Need 400 MiB free for Android platform extraction");
+                    File archive=new File(work,"agp-sdk36.zip"); copyAsset("agp-sdk36.zip",archive);
+                    require(expected.equals(hash(archive)),"Platform archive hash mismatch");
+                    remove(sdk); require(sdk.mkdirs(),"Cannot create SDK directory");
+                    long total=0; int entries=0; String prefix=sdk.getCanonicalPath()+File.separator;
+                    try(ZipInputStream z=new ZipInputStream(new FileInputStream(archive))) {
+                        for(ZipEntry e;(e=z.getNextEntry())!=null;) {
+                            require(++entries<=20000,"Too many SDK entries");
+                            File dst=new File(sdk,e.getName()); require(dst.getCanonicalPath().startsWith(prefix),"Invalid SDK entry");
+                            if(e.isDirectory()) dst.mkdirs(); else {dst.getParentFile().mkdirs(); try(OutputStream o=new FileOutputStream(dst)){byte[] b=new byte[65536]; int n; while((n=z.read(b))!=-1){total+=n;require(total<=512L*1024*1024,"SDK extraction limit");o.write(b,0,n);}}}
+                            z.closeEntry();
+                        }
+                    }
+                    require(jar.isFile(),"Missing SDK platform jar"); write(ready,expected+"\n"); Files.delete(archive.toPath());
+                }
+                require(hash(jar).equals(assetText("agp-android-jar-sha256.txt").trim()),"android.jar hash mismatch");
+                require(new File(sdk,"platforms/android-36/source.properties").isFile(),"SDK platform metadata missing");
+                try(ZipFile z=new ZipFile(jar)){require(z.getEntry("android/app/Activity.class")!=null,"Invalid platform jar");}
+                log.append("POCKET_AGP_SDK_PLATFORM_PASS\nResource SDK: ").append(sdk).append("\nandroid.jar SHA256: ").append(hash(jar)).append('\n');
+                File tool=new File(nativeDir,"libpocket_aapt2.so");
+                require(tool.canExecute() && hash(tool).equals(assetText("aapt2-sha256.txt").trim()),"AAPT2 executable/hash mismatch");
+                File alias=new File(sdk,"build-tools/36.0.0/aapt2");
+                require(alias.getParentFile().isDirectory(),"Build tools metadata missing");
+                Files.deleteIfExists(alias.toPath()); Os.symlink(tool.getAbsolutePath(),alias.getAbsolutePath());
+                log.append("POCKET_AAPT2_BINARY_SHA256_PASS\nAAPT2: ").append(tool).append('\n');
+                return sdk;
+            }
+            private String agpJarHash(File cache) throws Exception {
+                File base=new File(cache,"caches/modules-2/files-2.1/com.android.tools.build/gradle/8.10.1");
+                File[] dirs=base.listFiles(); require(dirs!=null,"AGP module missing in Gradle cache");
+                File found=null;
+                for(File d:dirs) {File j=new File(d,"gradle-8.10.1.jar"); if(j.isFile()){require(found==null,"Duplicate AGP JAR");found=j;}}
+                require(found!=null,"AGP JAR missing"); return hash(found);
+            }
+            private void seedAgpCache(File cache) throws Exception {
+                String expected=assetText("agp-cache-seed-sha256.txt").trim();
+                File marker=new File(cache,"pocket-seed-ready.txt");
+                File modules=new File(cache,"caches/modules-2");
+                if(marker.isFile() && modules.isDirectory()) {
+                    require(expected.equals(new String(Files.readAllBytes(marker.toPath()),java.nio.charset.StandardCharsets.UTF_8).trim()),"AGP seed version changed");
+                    log.append("POCKET_AGP_SEED_REUSED\n"); return;
+                }
+                require(getFilesDir().getUsableSpace()>1200L*1024*1024,"Need 1.2 GiB free for initial AGP cache and transforms");
+                File stage=new File(getFilesDir(),"agp-seed-staging"); remove(stage); require(stage.mkdirs(),"Cannot create seed staging");
+                MessageDigest md=MessageDigest.getInstance("SHA-256");
+                try(InputStream in=getAssets().open("agp-cache-seed.zip")){byte[] b=new byte[65536]; int n; while((n=in.read(b))!=-1)md.update(b,0,n);}
+                StringBuilder hex=new StringBuilder();for(byte b:md.digest())hex.append(String.format(Locale.ROOT,"%02x",b&255));
+                require(expected.equals(hex.toString()),"AGP seed ZIP hash mismatch");
+                long total=0; int entries=0; String prefix=stage.getCanonicalPath()+File.separator;
+                try(ZipInputStream z=new ZipInputStream(getAssets().open("agp-cache-seed.zip"))) {
+                    for(ZipEntry e;(e=z.getNextEntry())!=null;) {
+                        require(++entries<=30000,"Too many AGP cache entries");
+                        String name=e.getName();require(name.startsWith("modules-2/")&&!name.endsWith(".lock")&&!name.endsWith("/gc.properties"),"Invalid cache entry");
+                        File dst=new File(stage,name);require(dst.getCanonicalPath().startsWith(prefix),"Invalid cache path");
+                        if(e.isDirectory()) dst.mkdirs(); else {dst.getParentFile().mkdirs();try(OutputStream o=new FileOutputStream(dst)){byte[] b=new byte[65536];int n;while((n=z.read(b))!=-1){total+=n;require(total<=1024L*1024*1024,"AGP seed extraction limit");o.write(b,0,n);}}}
+                        z.closeEntry();
+                    }
+                }
+                File staged=new File(stage,"modules-2"); require(new File(staged,"files-2.1").isDirectory(),"Missing seed artifacts");
+                require(new File(staged,"metadata-2.107").isDirectory(),"Missing Gradle 8.14 metadata");
+                modules.getParentFile().mkdirs();
+                // Only incomplete initial seed may be replaced; successful/failed Gradle attempts keep their cache.
+                if(modules.exists()) remove(modules);
+                require(staged.renameTo(modules),"Cannot install AGP seed");
+                write(marker,expected+"\n"); remove(stage);
+                log.append("POCKET_AGP_SEED_SHA256_PASS\nSeed entries: ").append(entries).append("; bytes: ").append(total).append('\n');
+            }
+            private void testAgp(boolean offline, boolean resources) throws Exception {
+                agpSdk=prepareAgpSdk();
+                File cache=new File(getFilesDir(),"agp-cache-v1").getCanonicalFile(), ready=new File(cache,"pocket-agp-ready.txt");
+                seedAgpCache(cache);
+                if(offline) log.append("Using verified CI-seeded Gradle dependency cache; no online prerequisite.\n");
+                else log.append("Reusing existing AGP cache; downloads are retained on failure.\n");
+                gradleUserHome=cache; agpActive=true;
+                copyAsset("maven-cacerts",new File(work,"maven-cacerts"));
+                File dir=new File(work,"agp-project"), app=new File(dir,"app"), src=new File(app,"src/main/java/pocket/agp/probe"), meta=new File(dir,"gradle");
+                require(src.mkdirs()&&meta.mkdirs(),"Cannot create AGP project");
+                copyAsset("agp-settings.gradle",new File(dir,"settings.gradle"));
+                copyAsset("agp-build.gradle",new File(app,"build.gradle"));
+                copyAsset("agp-gradle.properties",new File(dir,"gradle.properties"));
+                copyAsset("agp-manifest.xml",new File(app,"src/main/AndroidManifest.xml"));
+                copyAsset("AgpMain.java",new File(src,"MainActivity.java"));
+                File res=new File(app,"src/main/res");
+                require(new File(res,"values").mkdirs() && new File(res,"layout").mkdirs(),"Cannot create Android resources");
+                copyAsset("agp-strings.xml",new File(res,"values/strings.xml"));
+                copyAsset("agp-layout.xml",new File(res,"layout/activity_main.xml"));
+                File verification=new File(meta,"verification-metadata.xml");copyAsset("agp-verification.xml",verification);
+                write(new File(dir,"local.properties"),"sdk.dir="+agpSdk.getAbsolutePath()+"\n");
+                log.append("AGP 8.10.1, strict verification SHA256: ").append(hash(verification)).append("\nAGP resources only; unsupported SDK tools are non-executable placeholders.\n");
+                List<String> args=new ArrayList<>(Arrays.asList("--no-daemon","--no-watch-fs","--no-build-cache","--no-configuration-cache","--max-workers=1","--console=plain","--stacktrace","--info","--dependency-verification=strict","-p",dir.getAbsolutePath()));
+                File aapt=new File(agpSdk,"build-tools/36.0.0/aapt2");
+                args.add("-Pandroid.aapt2FromMavenOverride="+aapt.getAbsolutePath());
+                if(resources) {
+                    File probe=new File(work,"PocketAaptProcessProbe.class"); copyAsset("PocketAaptProcessProbe.class",probe);
+                    String preflight=run("NATIVE AAPT2 SUBPROCESS PREFLIGHT",false,"-cp",work.getAbsolutePath(),"PocketAaptProcessProbe",aapt.getAbsolutePath());
+                    require(preflight.contains("POCKET_AAPT2_JAVA_SUBPROCESS_PASS"),"AAPT2 subprocess failed");
+                }
+                if(offline)args.add("--offline");args.add(":app:pocketAgpProbe");
+                if(resources)args.addAll(Arrays.asList(":app:mergeDebugResources",":app:processDebugMainManifest",":app:processDebugResources"));
+                String result=run(resources?"OFFLINE AGP RESOURCE BUILD":offline?"OFFLINE AGP CONFIGURATION":"ONLINE AGP CONFIGURATION",true,args.toArray(new String[0]));
+                for(String line:new String[]{"POCKET_AGP_VERSION=8.10.1","POCKET_AGP_VARIANTS=debug,release","POCKET_AGP_COMPILE_SDK=36","POCKET_AGP_TASKS_PASS","POCKET_AGP_CONFIG_PASS","BUILD SUCCESSFUL"})require(result.contains(line),"Missing AGP marker: "+line);
+                require(!result.contains("single-use Daemon")&&!result.contains("Starting process 'Gradle Worker Daemon"),"Unexpected Gradle subprocess");
+                String fingerprint=agpJarHash(cache)+"\n"+hash(verification)+"\n";
+                log.append("AGP JAR SHA256: ").append(agpJarHash(cache)).append('\n');
+                if(ready.isFile()) require(fingerprint.equals(new String(Files.readAllBytes(ready.toPath()),java.nio.charset.StandardCharsets.UTF_8)),"Cached AGP fingerprint changed");
+                write(ready,fingerprint);
+                if(offline){require(!result.contains("Downloading https://"),"Unexpected offline download");log.append("POCKET_AGP_OFFLINE_PASS\nPOCKET_AGP_D1_PASS\n");}
+                if(resources){
+                    for(String task:new String[]{"mergeDebugResources","processDebugMainManifest","processDebugResources"}) require(result.contains("> Task :app:"+task),"Missing actual task: "+task);
+                    verifyResourceOutput(new File(app,"build/intermediates"),aapt);
+                    log.append("POCKET_AGP_RESOURCE_OFFLINE_PASS\nPOCKET_AGP_D2_PASS\n");
+                }
+                if(!offline) {log.append("POCKET_AGP_ONLINE_PASS (seeded cache; fresh downloads not required)\nRestart app in airplane mode with Wi-Fi OFF and run offline AGP config.\n");}
+            }
+            private void verifyResourceOutput(File intermediates,File aapt) throws Exception {
+                List<File> all=new ArrayList<>(); collectFiles(intermediates,all);
+                File linked=null, rjar=null;
+                for(File f:all){
+                    if(f.getName().endsWith(".ap_")) try(ZipFile z=new ZipFile(f)){
+                        if(z.getEntry("resources.arsc")!=null && z.getEntry("AndroidManifest.xml")!=null && z.getEntry("res/layout/activity_main.xml")!=null) linked=f;
+                    }
+                    if(f.getName().equals("R.jar"))try(ZipFile z=new ZipFile(f)){
+                        if(z.getEntry("pocket/agp/probe/R$string.class")!=null && z.getEntry("pocket/agp/probe/R$layout.class")!=null)rjar=f;
+                    }
+                }
+                require(linked!=null,"Missing linked resource archive with actual layout"); require(rjar!=null,"Missing generated R classes");
+                String dump=dumpAapt(aapt,"dump","resources",linked.getAbsolutePath());
+                require(dump.contains("pocket_message") && dump.contains("pocket_accent") && dump.contains("activity_main") && dump.contains("Made on Mobile - AGP Resources"),"Linked resources do not match fixture");
+                String manifest=dumpAapt(aapt,"dump","xmltree",linked.getAbsolutePath(),"--file","AndroidManifest.xml");
+                require(manifest.contains("pocket.agp.probe") && manifest.contains("targetSdkVersion") && manifest.contains("activity"),"Linked manifest mismatch");
+                log.append("POCKET_AGP_BINARY_MANIFEST_PASS\nResource archive: ").append(linked).append(" bytes: ").append(linked.length()).append("\nResource SHA256: ").append(hash(linked)).append("\nR.jar SHA256: ").append(hash(rjar)).append("\nPOCKET_AGP_LINKED_RESOURCES_PASS\nPOCKET_AGP_R_CLASSES_PASS\n");
+            }
+            private String dumpAapt(File aapt,String... args)throws Exception {
+                File output=new File(work,"aapt-dump.log");
+                List<String> cmd=new ArrayList<>();cmd.add(aapt.getAbsolutePath());cmd.addAll(Arrays.asList(args));
+                Process child=new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(output).start();
+                try { require(child.waitFor(60,TimeUnit.SECONDS),"AAPT2 dump timeout"); require(child.exitValue()==0,"AAPT2 dump failed"); }
+                finally {if(child.isAlive())child.destroyForcibly();}
+                String dump=new String(Files.readAllBytes(output.toPath()),java.nio.charset.StandardCharsets.UTF_8); log.append(dump).append('\n');
+                return dump;
+            }
+            private void collectFiles(File dir,List<File> out) throws IOException {
+                File[] entries=dir.listFiles(); require(entries!=null,"Cannot list "+dir);
+                for(File f:entries){if(Files.isSymbolicLink(f.toPath()))continue;if(f.isDirectory())collectFiles(f,out);else if(f.isFile())out.add(f);}
+            }
+            private String run(String label,boolean gradle,String... args) throws Exception {
+                return runChecked(label,gradle,0,args);
+            }
+            private String runChecked(String label,boolean gradle,int expected,String... args) throws Exception {
+                File output=new File(work,"process.log");
+                String jvmArgs="-Xint -Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= -Djava.io.tmpdir="+file("tmp");
+                if(gradle) jvmArgs+=" --add-exports=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED --add-exports=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED";
+                if(agpActive) jvmArgs+=" -Djdk.lang.Process.launchMechanism=FORK";
+                if(gradle && agpActive) jvmArgs=jvmArgs.replace("-Xmx512m","-Xmx768m");
+                if(gradle && (mavenActive || agpActive)) jvmArgs+=" -Djavax.net.ssl.trustStore="+file("maven-cacerts");
+                List<String> cmd=new ArrayList<>();cmd.add(launcher.getAbsolutePath());cmd.addAll(Arrays.asList(jvmArgs.split(" ")));
+                cmd.addAll(Arrays.asList("-Duser.home="+work,"-Djava.awt.headless=true","-Dorg.gradle.native=false","-Dorg.gradle.internal.instrumentation.agent=false","-Dorg.gradle.vfs.watch=false","-Dorg.gradle.daemon=false","-Dorg.gradle.jvmargs="+jvmArgs));
+                if(gradle)cmd.addAll(Arrays.asList("-jar",new File(gradleHome,"lib/gradle-gradle-cli-main-8.14.3.jar").getAbsolutePath(),"-g",gradleUserHome.getAbsolutePath()));
+                cmd.addAll(Arrays.asList(args));
+                ProcessBuilder pb=new ProcessBuilder(cmd).directory(work).redirectErrorStream(true).redirectOutput(output);
+                Map<String,String> env=pb.environment();env.put("JAVA_HOME",home.getAbsolutePath());env.put("POCKET_JAVA_HOME",home.getAbsolutePath());env.put("HOME",work.getAbsolutePath());env.put("TMPDIR",file("tmp"));env.put("GRADLE_USER_HOME",gradleUserHome.getAbsolutePath());env.put("LD_LIBRARY_PATH",nativeDir+":"+home+"/lib:"+home+"/lib/server");env.put("PATH",home+"/bin:/system/bin");
+                if(agpActive) { env.put("ANDROID_HOME",agpSdk.getAbsolutePath()); env.put("ANDROID_SDK_ROOT",agpSdk.getAbsolutePath()); }
+                for(String k:new String[]{"JAVA_TOOL_OPTIONS","_JAVA_OPTIONS","JDK_JAVA_OPTIONS","CLASSPATH","GRADLE_OPTS","JAVA_OPTS"})env.remove(k);
+                log.append("\n--- ").append(label).append(" ---\n");
+                final String progress=log.toString()+"Running "+label+"...";
+                runOnUiThread(() -> {console.setText(progress); last=progress;});
+                long start=SystemClock.elapsedRealtime();Process proc=pb.start();int code=124;
+                try{
+                    proc.getOutputStream().close();
+                    long limit=agpActive?3600000L:600000L;
+                    while(true){
+                        if(proc.waitFor(5,TimeUnit.SECONDS)){code=proc.exitValue();break;}
+                        long elapsed=SystemClock.elapsedRealtime()-start;
+                        if(elapsed>=limit){log.append("Process timeout; persistent AGP cache retained if active.\n");proc.destroyForcibly();proc.waitFor(5,TimeUnit.SECONDS);break;}
+                        if(agpActive){
+                            String tail="";try(RandomAccessFile raf=new RandomAccessFile(output,"r")){long length=raf.length();int count=(int)Math.min(length,12000);byte[] b=new byte[count];raf.seek(length-count);raf.readFully(b);tail=new String(b,java.nio.charset.StandardCharsets.UTF_8);}catch(IOException ignored){}
+                            final String update=progress+"\nElapsed: "+(elapsed/1000)+" s; output bytes: "+output.length()+"\n--- LIVE LOG TAIL ---\n"+tail;
+                            runOnUiThread(()->{console.setText(update);last=update;});
+                        }
+                    }
+                }finally{if(proc.isAlive())proc.destroyForcibly();}
+                String text;try(InputStream in=new FileInputStream(output)){text=new String(readLimited(in,agpActive?4*1024*1024:256*1024),java.nio.charset.StandardCharsets.UTF_8);}log.append(text).append("\nExit code: ").append(code).append("\nElapsed: ").append(SystemClock.elapsedRealtime()-start).append(" ms\n");require(code==expected,label+" unexpected exit code: "+code+" (expected "+expected+")");return text;
+            }
+            private String file(String n){return new File(work,n).getAbsolutePath();}
+            private String assetText(String n)throws Exception{try(InputStream in=getAssets().open(n)){return new String(readLimited(in,1024*1024),java.nio.charset.StandardCharsets.UTF_8);}}
+            private void copyAsset(String n,File dst)throws Exception{try(InputStream in=getAssets().open(n);OutputStream out=new FileOutputStream(dst)){byte[] b=new byte[65536];int k;while((k=in.read(b))!=-1)out.write(b,0,k);}}
+            private static byte[] readLimited(InputStream in,int max)throws IOException{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;while(out.size()<max&&(n=in.read(b,0,Math.min(b.length,max-out.size())))!=-1)out.write(b,0,n);return out.toByteArray();}
+            private static String hash(File f)throws Exception{MessageDigest m=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)m.update(b,0,n);}StringBuilder s=new StringBuilder();for(byte b:m.digest())s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
+            private static void require(boolean v,String msg)throws IOException{if(!v)throw new IOException(msg);}
+            private static void write(File f,String s)throws IOException{try(OutputStream o=new FileOutputStream(f)){o.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));}}
+            private static void remove(File f)throws IOException{if(!Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return;if(!Files.isSymbolicLink(f.toPath())&&f.isDirectory()){File[] children=f.listFiles();require(children!=null,"Cannot list "+f);for(File c:children)remove(c);}Files.delete(f.toPath());}
+        }
+        JAVA
+        cat > lab/PocketSocketProbe.java <<'SOCKETJAVA'
+        import java.net.*;
+        import java.util.Enumeration;
+        public class PocketSocketProbe {
+            public static void main(String[] args) throws Exception {
+                boolean ok=true;
+                try {
+                    Enumeration<NetworkInterface> interfaces=NetworkInterface.getNetworkInterfaces();
+                    int count=0;
+                    if(interfaces!=null) while(interfaces.hasMoreElements()) { interfaces.nextElement(); count++; }
+                    System.out.println("NetworkInterface enumeration: PASS; count="+count);
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                try(DatagramSocket socket=new DatagramSocket(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),0))) {
+                    System.out.println("IPv4 loopback UDP bind: PASS");
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                try(ServerSocket socket=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) {
+                    System.out.println("IPv4 loopback TCP bind: PASS");
+                } catch(Exception e) { ok=false; e.printStackTrace(); }
+                if(!ok) System.exit(1);
+                System.out.println("POCKET_LOCAL_SOCKET_PROBE_PASS");
+            }
+        }
+        SOCKETJAVA
+        javac --release 8 -d lab/assets lab/PocketSocketProbe.java
+        cat > lab/assets/settings.gradle <<'SETTINGS'
+        rootProject.name = 'pocket-gradle-probe'
+        SETTINGS
+        cat > lab/assets/build.gradle <<'GRADLE'
+        tasks.register('pocketProbe') {
+            doLast {
+                int sum = (1..100).sum()
+                assert sum == 5050
+                File result = new File(project.buildDir, 'pocket-probe.txt')
+                result.parentFile.mkdirs()
+                result.text = sum.toString() + '\n'
+                println "POCKET_TASK_RESULT=${sum}"
+            }
+        }
+        GRADLE
+        cat > lab/AndroidManifest.xml <<'XML'
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.pocketstudio.gradlelab.agpresourcelab" android:versionCode="1" android:versionName="3C5D1 Fix 1">
+          <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+          <uses-permission android:name="android.permission.INTERNET" />
+          <application android:label="Pocket Studio AGP Resource Lab" android:theme="@android:style/Theme.Material.NoActionBar" android:extractNativeLibs="true" android:allowBackup="false">
+            <activity android:name="com.pocketstudio.gradlelab.agpresourcelab.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          </application>
+        </manifest>
+        XML
+        cat > lab/res/values/strings.xml <<'RES'
+        <resources><string name="app_name">Pocket Studio AGP Lab</string></resources>
+        RES
+
+        cat > lab/assets/project-settings.gradle <<'FIXTURE0'
+        rootProject.name = 'pocket-project'
+        FIXTURE0
+
+        cat > lab/assets/project-build.gradle <<'FIXTURE1'
+        plugins { id 'java' }
+        version = '1.0'
+        tasks.withType(JavaCompile).configureEach {
+            options.release = 8
+            options.encoding = 'UTF-8'
+            options.fork = false
+            options.incremental = true
+            doFirst {
+                def metadata = javaCompiler.get().metadata
+                def current = new File(System.getProperty('java.home')).canonicalFile
+                def selected = metadata.installationPath.asFile.canonicalFile
+                def compilerModule = ModuleLayer.boot().findModule('jdk.compiler').orElseThrow()
+                def consumer = getClass().getModule()
+                def apiExport = compilerModule.isExported('com.sun.tools.javac.api', consumer)
+                def utilExport = compilerModule.isExported('com.sun.tools.javac.util', consumer)
+                logger.lifecycle("Pocket JVM home: ${current}; compiler home: ${selected}")
+                logger.lifecycle("Pocket compiler current JVM: ${metadata.isCurrentJvm()}; api export: ${apiExport}; util export: ${utilExport}")
+                if (current != selected || !metadata.isCurrentJvm() || !apiExport || !utilExport || javax.tools.ToolProvider.getSystemJavaCompiler() == null) {
+                    throw new GradleException('Pocket compiler preflight failed: current JDK or compiler module access mismatch')
+                }
+                logger.lifecycle('POCKET_COMPILER_PREFLIGHT_PASS')
+            }
+        }
+        tasks.named('jar') {
+            archiveFileName = 'pocket-project.jar'
+            manifest { attributes('Main-Class': 'pocket.probe.Main') }
+            preserveFileTimestamps = false
+            reproducibleFileOrder = true
+        }
+        FIXTURE1
+
+        cat > lab/assets/project-gradle.properties <<'FIXTURE2'
+        org.gradle.java.installations.auto-detect=false
+        org.gradle.java.installations.auto-download=false
+        org.gradle.parallel=false
+        FIXTURE2
+
+        cat > lab/assets/ProjectMain.java <<'FIXTURE3'
+        package pocket.probe;
+        public final class Main {
+            public static void main(String[] args) {
+                System.out.println("POCKET_PROJECT_RESULT=" + Calculator.sum());
+                System.out.println(Message.label());
+            }
+        }
+        FIXTURE3
+
+        cat > lab/assets/ProjectCalculator.java <<'FIXTURE4'
+        package pocket.probe;
+        public final class Calculator {
+            public static int sum() {
+                int total = 0;
+                for (int i = 1; i <= 100; i++) total += i;
+                return total;
+            }
+        }
+        FIXTURE4
+
+        cat > lab/assets/ProjectMessage.java <<'FIXTURE5'
+        package pocket.probe;
+        public final class Message {
+            public static String label() { return "Made on Mobile - Gradle Java Project"; }
+        }
+        FIXTURE5
+        cat > lab/assets/maven-settings.gradle <<'MSET'
+        rootProject.name = 'pocket-maven'
+        MSET
+        # Copy the mobile-tested Gradle compiler setup; change only the JAR name and main class.
+        sed -e 's/pocket-project.jar/pocket-maven.jar/' -e 's/pocket.probe.Main/pocket.maven.Main/' lab/assets/project-build.gradle > lab/assets/maven-build.gradle
+        cat >> lab/assets/maven-build.gradle <<'MGRADLE'
+        repositories {
+            mavenCentral {
+                content { excludeGroup('androidx.annotation') }
+                metadataSources { mavenPom(); ignoreGradleMetadataRedirection() }
+            }
+            google {
+                content { includeGroup('androidx.annotation') }
+                metadataSources { mavenPom(); ignoreGradleMetadataRedirection() }
+            }
+        }
+        dependencies {
+            implementation 'org.apache.commons:commons-text:1.12.0'
+            implementation 'androidx.annotation:annotation:1.3.0'
+        }
+        tasks.register('pocketClasspath') {
+            dependsOn tasks.named('jar')
+            doLast {
+                def artifacts = configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts
+                artifacts.each { a -> println "POCKET_RESOLVED=${a.moduleVersion.id}" }
+                def out = layout.buildDirectory.file('pocket-classpath.txt').get().asFile
+                out.parentFile.mkdirs()
+                out.text = artifacts.collect { it.file.canonicalPath }.sort().join('\n') + '\n'
+                println 'POCKET_MAVEN_CLASSPATH_PASS'
+            }
+        }
+        MGRADLE
+        cat > lab/assets/MavenMain.java <<'MJAVA'
+        package pocket.maven;
+        import org.apache.commons.text.StringEscapeUtils;
+        import org.apache.commons.lang3.StringUtils;
+        import androidx.annotation.NonNull;
+        public final class Main {
+            @NonNull static String value() { return "Pocket"; }
+            public static void main(String[] args) throws Exception {
+                String escaped=StringEscapeUtils.escapeHtml4("<"+value()+">");
+                String reversed=StringUtils.reverse(value());
+                String annotation=Class.forName("androidx.annotation.NonNull").getName();
+                if(!"&lt;Pocket&gt;".equals(escaped)||!"tekcoP".equals(reversed)||!"androidx.annotation.NonNull".equals(annotation)) throw new AssertionError("Maven runtime mismatch");
+                System.out.println("POCKET_TEXT="+escaped);
+                System.out.println("POCKET_TRANSITIVE="+reversed);
+                System.out.println("POCKET_GOOGLE="+annotation);
+                System.out.println("POCKET_MAVEN_RUNTIME_PASS");
+            }
+        }
+        MJAVA
+        cat > lab/assets/maven-missing.gradle <<'MMISSING'
+        repositories {
+            mavenCentral { metadataSources { mavenPom(); ignoreGradleMetadataRedirection() } }
+        }
+        configurations { missingProbe }
+        dependencies { missingProbe 'org.apache.commons:commons-text:1.11.0' }
+        tasks.register('pocketMissing') {
+            doLast { configurations.missingProbe.files.each { println it } }
+        }
+        MMISSING
+        cat > lab/PocketAaptProcessProbe.java <<'AAPTJAVA'
+        import java.io.*;
+        import java.util.concurrent.TimeUnit;
+        public class PocketAaptProcessProbe {
+            public static void main(String[] args) throws Exception {
+                File output=File.createTempFile("pocket-aapt", ".log");
+                Process p=new ProcessBuilder(args[0],"version").redirectErrorStream(true).redirectOutput(output).start();
+                try {
+                    if(!p.waitFor(45,TimeUnit.SECONDS))throw new IOException("AAPT2 timeout");
+                    String text=new String(java.nio.file.Files.readAllBytes(output.toPath()),java.nio.charset.StandardCharsets.UTF_8);
+                    System.out.println(text);
+                    if(p.exitValue()!=0 || !text.contains("Android Asset Packaging Tool"))throw new IOException("Unexpected AAPT2 result");
+                    System.out.println("POCKET_AAPT2_JAVA_SUBPROCESS_PASS");
+                } finally {if(p.isAlive())p.destroyForcibly();output.delete();}
+            }
+        }
+        AAPTJAVA
+        javac --release 8 -d lab/assets lab/PocketAaptProcessProbe.java
+        cat > lab/assets/agp-strings.xml <<'RESVALUES'
+        <resources><string name="pocket_message">Made on Mobile - AGP Resources</string><color name="pocket_accent">#80CBC4</color></resources>
+        RESVALUES
+        cat > lab/assets/agp-layout.xml <<'RESLAYOUT'
+        <TextView xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/pocket_text" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/pocket_accent" android:text="@string/pocket_message" />
+        RESLAYOUT
+        cat > lab/assets/agp-settings.gradle <<'AGPSET'
+        pluginManagement {
+            repositories {
+                google()
+                mavenCentral()
+            }
+        }
+        dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+        rootProject.name = 'pocket-agp'
+        include ':app'
+        AGPSET
+        cat > lab/assets/agp-build.gradle <<'AGPBUILD'
+        plugins { id 'com.android.application' version '8.10.1' }
+        android {
+            namespace 'pocket.agp.probe'
+            compileSdk 36
+            buildToolsVersion '36.0.0'
+            defaultConfig {
+                applicationId 'pocket.agp.probe'
+                minSdk 30
+                targetSdk 36
+                versionCode 1
+                versionName '1.0'
+            }
+            buildTypes { release { minifyEnabled false } }
+        }
+        def variantNames = []
+        androidComponents.onVariants(androidComponents.selector().all()) { variant -> variantNames.add(variant.name) }
+        tasks.register('pocketAgpProbe') {
+            doLast {
+                assert plugins.hasPlugin('com.android.application')
+                assert com.android.Version.ANDROID_GRADLE_PLUGIN_VERSION == '8.10.1'
+                assert android.compileSdk == 36
+                assert android.defaultConfig.minSdk == 30 && android.defaultConfig.targetSdk == 36
+                assert variantNames.sort() == ['debug', 'release']
+                def required = ['assembleDebug','assembleRelease','compileDebugJavaWithJavac','processDebugResources','packageDebug']
+                assert tasks.names.containsAll(required) : "Missing AGP tasks: ${required - tasks.names}"
+                println 'POCKET_AGP_VERSION=8.10.1'
+                println 'POCKET_AGP_VARIANTS=debug,release'
+                println 'POCKET_AGP_COMPILE_SDK=36'
+                println 'POCKET_AGP_TASKS_PASS'
+                println 'POCKET_AGP_CONFIG_PASS'
+            }
+        }
+        AGPBUILD
+        cp lab/assets/project-gradle.properties lab/assets/agp-gradle.properties
+        printf '%s\n' 'android.builder.sdkDownload=false' 'android.useAndroidX=true' >> lab/assets/agp-gradle.properties
+        cat > lab/assets/agp-manifest.xml <<'AGPMANIFEST'
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="@string/pocket_message"><activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>
+        AGPMANIFEST
+        cat > lab/assets/AgpMain.java <<'AGPJAVA'
+        package pocket.agp.probe;
+        public class MainActivity extends android.app.Activity {
+            @Override public void onCreate(android.os.Bundle state) {
+                super.onCreate(state);
+                android.widget.TextView view=new android.widget.TextView(this);
+                view.setText("Made on Mobile - AGP Probe"); setContentView(view);
+            }
+        }
+        AGPJAVA
+    - name: 'Host smoke test: Gradle task, Java project, incremental build and recovery'
+      shell: bash
+      run: |
+        set -euo pipefail
+        java -cp lab/assets PocketSocketProbe | tee reports/host-socket-probe.txt
+        grep -F POCKET_LOCAL_SOCKET_PROBE_PASS reports/host-socket-probe.txt
+        mkdir -p host/project host/gradle-user-home host/tmp
+        cp lab/assets/{settings.gradle,build.gradle} host/project/
+        jar="$PWD/host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar"
+        home="$PWD/host/gradle-user-home"
+        opts=(--add-exports=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED --add-exports=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED -Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= "-Djava.io.tmpdir=$PWD/host/tmp")
+        common=(-Dorg.gradle.native=false -Dorg.gradle.internal.instrumentation.agent=false -Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false "-Dorg.gradle.jvmargs=${opts[*]}")
+        java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --version | tee reports/gradle-host-version.txt
+        grep -F 'Gradle 8.14.3' reports/gradle-host-version.txt
+        java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --offline --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace -p "$PWD/host/project" pocketProbe | tee reports/gradle-host-task.txt
+        grep -F 'BUILD SUCCESSFUL' reports/gradle-host-task.txt
+        grep -F 'POCKET_TASK_RESULT=5050' reports/gradle-host-task.txt
+        test "$(cat host/project/build/pocket-probe.txt)" = 5050
+
+        p="$PWD/host/java-project"
+        mkdir -p "$p/src/main/java/pocket/probe"
+        cp lab/assets/project-settings.gradle "$p/settings.gradle"
+        cp lab/assets/project-build.gradle "$p/build.gradle"
+        cp lab/assets/project-gradle.properties "$p/gradle.properties"
+        cp lab/assets/ProjectMain.java "$p/src/main/java/pocket/probe/Main.java"
+        cp lab/assets/ProjectCalculator.java "$p/src/main/java/pocket/probe/Calculator.java"
+        cp lab/assets/ProjectMessage.java "$p/src/main/java/pocket/probe/Message.java"
+        export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+        run_project() {
+          java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$home" --offline --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace --info -p "$p" "$@"
+        }
+        run_project clean build | tee reports/host-project-clean.txt
+        grep -F 'BUILD SUCCESSFUL' reports/host-project-clean.txt
+        grep -F '> Task :compileJava' reports/host-project-clean.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-clean.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-clean.txt
+        if grep -F "Starting process 'Gradle Worker Daemon" reports/host-project-clean.txt; then exit 1; fi
+        grep -F '> Task :jar' reports/host-project-clean.txt
+        outjar="$p/build/libs/pocket-project.jar"
+        java -jar "$outjar" | tee reports/host-project-run.txt
+        grep -Fx POCKET_PROJECT_RESULT=5050 reports/host-project-run.txt
+        original=$(sha256sum "$outjar" | cut -d' ' -f1)
+        run_project build | tee reports/host-project-unchanged.txt
+        grep -F ':compileJava UP-TO-DATE' reports/host-project-unchanged.txt
+        grep -F ':jar UP-TO-DATE' reports/host-project-unchanged.txt
+        test "$original" = "$(sha256sum "$outjar" | cut -d' ' -f1)"
+        sed -i 's/return total;/return total + 1;/' "$p/src/main/java/pocket/probe/Calculator.java"
+        run_project build | tee reports/host-project-edited.txt
+        grep -F 'BUILD SUCCESSFUL' reports/host-project-edited.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-edited.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-edited.txt
+        ! grep -F ':compileJava UP-TO-DATE' reports/host-project-edited.txt
+        java -jar "$outjar" | tee reports/host-project-edited-run.txt
+        grep -Fx POCKET_PROJECT_RESULT=5051 reports/host-project-edited-run.txt
+        test "$original" != "$(sha256sum "$outjar" | cut -d' ' -f1)"
+        sed -i 's/return total + 1;/return pocketUndefinedSymbol;/' "$p/src/main/java/pocket/probe/Calculator.java"
+        set +e
+        run_project compileJava > reports/host-project-expected-error.txt 2>&1
+        code=$?
+        set -e
+        test "$code" = 1
+        grep -F ':compileJava FAILED' reports/host-project-expected-error.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-expected-error.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-expected-error.txt
+        grep -F 'cannot find symbol' reports/host-project-expected-error.txt
+        grep -F 'pocketUndefinedSymbol' reports/host-project-expected-error.txt
+        cp lab/assets/ProjectCalculator.java "$p/src/main/java/pocket/probe/Calculator.java"
+        run_project clean build | tee reports/host-project-recovered.txt
+        grep -F 'BUILD SUCCESSFUL' reports/host-project-recovered.txt
+        grep -F 'Compilation mode: in-process compilation' reports/host-project-recovered.txt
+        grep -F 'POCKET_COMPILER_PREFLIGHT_PASS' reports/host-project-recovered.txt
+        java -jar "$outjar" | tee reports/host-project-recovered-run.txt
+        grep -Fx POCKET_PROJECT_RESULT=5050 reports/host-project-recovered-run.txt
+        test "$original" = "$(sha256sum "$outjar" | cut -d' ' -f1)"
+        printf '%s\n' POCKET_GRADLE_PROJECT_HOST_PASS | tee reports/host-project-pass.txt
+    - name: Host Maven online, strict verification, offline and negative tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+        cp -L "$JAVA_HOME/lib/security/cacerts" lab/assets/maven-cacerts
+        test -s lab/assets/maven-cacerts
+        sha256sum lab/assets/maven-cacerts > reports/maven-truststore-sha256.txt
+        p="$PWD/host/maven-project"
+        mkdir -p "$p/src/main/java/pocket/maven" "$p/gradle" host/maven-bootstrap-cache host/maven-strict-cache host/tmp
+        cp lab/assets/maven-settings.gradle "$p/settings.gradle"
+        cp lab/assets/maven-build.gradle "$p/build.gradle"
+        cp lab/assets/project-gradle.properties "$p/gradle.properties"
+        cp lab/assets/MavenMain.java "$p/src/main/java/pocket/maven/Main.java"
+        jar="$PWD/host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar"
+        opts=(--add-exports=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED --add-exports=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED -Xms64m -Xmx512m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= "-Djava.io.tmpdir=$PWD/host/tmp" "-Djavax.net.ssl.trustStore=$PWD/lab/assets/maven-cacerts")
+        common=(-Dorg.gradle.native=false -Dorg.gradle.internal.instrumentation.agent=false -Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false "-Dorg.gradle.jvmargs=${opts[*]}")
+        run_maven() {
+          local cache="$1"; shift
+          java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$cache" --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace --info "$@"
+        }
+        bootstrap="$PWD/host/maven-bootstrap-cache"
+        strict="$PWD/host/maven-strict-cache"
+        run_maven "$bootstrap" -p "$p" --write-verification-metadata sha256 clean build pocketClasspath | tee reports/maven-bootstrap.txt
+        cp "$p/gradle/verification-metadata.xml" lab/assets/maven-verification.xml
+        cp lab/assets/maven-verification.xml reports/maven-verification.xml
+        sha256sum lab/assets/maven-verification.xml > reports/maven-verification-sha256.txt
+        python3 - <<'PYCODE'
+        import xml.etree.ElementTree as E
+        import re
+        root=E.parse('lab/assets/maven-verification.xml').getroot()
+        ns={'v':root.tag.split('}')[0][1:]}
+        expected={('org.apache.commons','commons-text','1.12.0'),('org.apache.commons','commons-lang3','3.14.0'),('androidx.annotation','annotation','1.3.0')}
+        for c in root.findall('.//v:component',ns):
+            coord=tuple(c.get(k) for k in ('group','name','version'))
+            if coord in expected:
+                name=c.get('name')+'-'+c.get('version')+'.jar'
+                hashes=[h.get('value') for a in c.findall('v:artifact',ns) if a.get('name')==name for h in a.findall('v:sha256',ns)]
+                assert hashes and all(re.fullmatch('[0-9a-f]{64}',h) for h in hashes), (coord,hashes)
+                expected.remove(coord)
+        assert not expected,expected
+        print('All three runtime JARs have SHA256 verification metadata')
+        PYCODE
+        run_maven "$strict" -p "$p" --dependency-verification=strict clean build pocketClasspath | tee reports/maven-online.txt
+        grep -F 'Compilation mode: in-process compilation' reports/maven-online.txt
+        grep -F 'https://repo.maven.apache.org/maven2/' reports/maven-online.txt
+        grep -F 'https://dl.google.com/dl/android/maven2/' reports/maven-online.txt
+        verify_run() {
+          grep -Fx 'POCKET_RESOLVED=org.apache.commons:commons-text:1.12.0' "$1"
+          grep -Fx 'POCKET_RESOLVED=org.apache.commons:commons-lang3:3.14.0' "$1"
+          grep -Fx 'POCKET_RESOLVED=androidx.annotation:annotation:1.3.0' "$1"
+          test "$(wc -l < "$p/build/pocket-classpath.txt")" -eq 3
+          cp=$(paste -sd: "$p/build/pocket-classpath.txt")
+          java -cp "$p/build/libs/pocket-maven.jar:$cp" pocket.maven.Main | tee "$2"
+          grep -Fx 'POCKET_MAVEN_RUNTIME_PASS' "$2"
+        }
+        verify_run reports/maven-online.txt reports/maven-online-run.txt
+        run_maven "$strict" -p "$p" --offline --dependency-verification=strict clean build pocketClasspath | tee reports/maven-offline.txt
+        verify_run reports/maven-offline.txt reports/maven-offline-run.txt
+        if grep -F 'Downloading https://' reports/maven-offline.txt; then exit 1; fi
+        # Prove strict verification rejects a deliberately incorrect SHA256 without altering any cached JAR.
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        import re
+        p=Path('host/maven-project/gradle/verification-metadata.xml')
+        s=p.read_text(); pattern=r'(<artifact name="commons-text-1\.12\.0\.jar">\s*<sha256 value=")[0-9a-f]{64}'
+        changed,n=re.subn(pattern,lambda m:m.group(1)+'0'*64,s); assert n==1,n
+        p.write_text(changed)
+        PYCODE
+        set +e
+        run_maven "$strict" -p "$p" --offline --dependency-verification=strict clean build pocketClasspath > reports/maven-expected-checksum-error.txt 2>&1
+        code=$?
+        set -e
+        test "$code" = 1
+        grep -Fi 'dependency verification failed' reports/maven-expected-checksum-error.txt
+        cp lab/assets/maven-verification.xml "$p/gradle/verification-metadata.xml"
+        missing="$PWD/host/maven-missing"
+        mkdir -p "$missing"
+        cp lab/assets/maven-settings.gradle "$missing/settings.gradle"
+        cp lab/assets/maven-missing.gradle "$missing/build.gradle"
+        set +e
+        run_maven "$strict" -p "$missing" --offline pocketMissing > reports/maven-expected-missing.txt 2>&1
+        code=$?
+        set -e
+        test "$code" = 1
+        grep -F 'commons-text:1.11.0' reports/maven-expected-missing.txt
+        grep -F 'No cached version' reports/maven-expected-missing.txt
+        grep -F 'offline mode' reports/maven-expected-missing.txt
+        printf '%s\n' POCKET_MAVEN_HOST_PASS | tee reports/maven-host-pass.txt
+    - name: Host AGP resource bootstrap, strict online and relocated offline tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+        export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+        # Ship real platform and build-tools metadata; only AAPT2 is executable on Android.
+        python3 - "$sdk" <<'PYCODE'
+        import sys,hashlib
+        from pathlib import Path
+        from zipfile import ZipFile,ZIP_DEFLATED
+        source=Path(sys.argv[1])/'platforms/android-36'
+        assert (source/'android.jar').is_file() and (source/'source.properties').is_file()
+        out=Path('lab/assets/agp-sdk36.zip')
+        files=sorted(p for p in source.rglob('*') if p.is_file())
+        assert sum(p.stat().st_size for p in files)<=512*1024*1024
+        bt=Path(sys.argv[1])/'build-tools/36.0.0'
+        assert (bt/'source.properties').is_file() and (bt/'core-lambda-stubs.jar').is_file()
+        with ZipFile(out,'w',ZIP_DEFLATED,compresslevel=6) as z:
+            for p in files:z.write(p,'platforms/android-36/'+p.relative_to(source).as_posix())
+            for name in ('source.properties','package.xml','core-lambda-stubs.jar','runtime.properties'):
+                if (bt/name).is_file():z.write(bt/name,'build-tools/36.0.0/'+name)
+            # AGP's SDK validity checks can require presence of unrelated paths. These are explicit
+            # non-executable sentinels, never fake working tools; attempting to run one must fail.
+            for name in ('aapt','aidl','dexdump','zipalign','split-select','llvm-rs-cc','bcc_compat','ld-arm','ld-arm64','ld-x86','ld-x86_64','ld-mips','lld','renderscript','lib/dx.jar','lib/d8.jar','lib/apksigner.jar','dx','d8','apksigner'):
+                if (bt/name).is_file():z.writestr('build-tools/36.0.0/'+name,'POCKET STUDIO D2: unsupported tool, not executable\n')
+            for name in ('renderscript/include','renderscript/clang-include'):
+                if (bt/name).is_dir():z.writestr('build-tools/36.0.0/'+name+'/',b'')
+        for name,path in [('agp-sdk36-sha256.txt',out),('agp-android-jar-sha256.txt',source/'android.jar')]:
+            Path('lab/assets',name).write_text(hashlib.sha256(path.read_bytes()).hexdigest()+'\n')
+        PYCODE
+        mkdir -p host/agp-sdk host/agp-bootstrap-cache host/agp-strict-cache host/tmp
+        unzip -q lab/assets/agp-sdk36.zip -d host/agp-sdk
+        ln -s "$BUILD_TOOLS/aapt2" host/agp-sdk/build-tools/36.0.0/aapt2
+        export ANDROID_HOME="$PWD/host/agp-sdk" ANDROID_SDK_ROOT="$PWD/host/agp-sdk"
+        p="$PWD/host/agp-project"
+        mkdir -p "$p/app/src/main/java/pocket/agp/probe" "$p/gradle" "$p/app/src/main/res/values" "$p/app/src/main/res/layout"
+        cp lab/assets/agp-strings.xml "$p/app/src/main/res/values/strings.xml"
+        cp lab/assets/agp-layout.xml "$p/app/src/main/res/layout/activity_main.xml"
+        cp lab/assets/agp-settings.gradle "$p/settings.gradle"
+        cp lab/assets/agp-build.gradle "$p/app/build.gradle"
+        cp lab/assets/agp-gradle.properties "$p/gradle.properties"
+        cp lab/assets/agp-manifest.xml "$p/app/src/main/AndroidManifest.xml"
+        cp lab/assets/AgpMain.java "$p/app/src/main/java/pocket/agp/probe/MainActivity.java"
+        printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$p/local.properties"
+        jar="$PWD/host/gradle/gradle-8.14.3/lib/gradle-gradle-cli-main-8.14.3.jar"
+        opts=(--add-exports=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED --add-exports=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED -Xms64m -Xmx768m -XX:-UsePerfData -Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US -Duser.variant= "-Djava.io.tmpdir=$PWD/host/tmp" "-Djavax.net.ssl.trustStore=$PWD/lab/assets/maven-cacerts")
+        common=(-Dorg.gradle.native=false -Dorg.gradle.internal.instrumentation.agent=false -Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false "-Dorg.gradle.jvmargs=${opts[*]}")
+        run_agp() {
+          local cache="$1"; shift
+          java "${opts[@]}" "${common[@]}" -jar "$jar" -g "$cache" --no-daemon --no-watch-fs --no-build-cache --no-configuration-cache --max-workers=1 --console=plain --stacktrace --info -p "$p" "$@" "-Pandroid.aapt2FromMavenOverride=$ANDROID_HOME/build-tools/36.0.0/aapt2" :app:pocketAgpProbe :app:mergeDebugResources :app:processDebugMainManifest :app:processDebugResources
+        }
+        verify_agp() {
+          for marker in POCKET_AGP_VERSION=8.10.1 POCKET_AGP_VARIANTS=debug,release POCKET_AGP_COMPILE_SDK=36 POCKET_AGP_TASKS_PASS POCKET_AGP_CONFIG_PASS; do grep -Fx "$marker" "$1"; done
+          grep -F 'BUILD SUCCESSFUL' "$1"
+          for task in mergeDebugResources processDebugMainManifest processDebugResources; do grep -F "> Task :app:$task" "$1"; done
+          python3 - "$p/app/build/intermediates" "$BUILD_TOOLS/aapt2" <<'PYCODE'
+        from pathlib import Path
+        from zipfile import ZipFile
+        import sys,subprocess
+        base=Path(sys.argv[1]); linked=[]; rjars=[]
+        for f in base.rglob('*.ap_'):
+            with ZipFile(f) as z:
+                if {'resources.arsc','AndroidManifest.xml','res/layout/activity_main.xml'}<=set(z.namelist()): linked.append(f)
+        for f in base.rglob('R.jar'):
+            with ZipFile(f) as z:
+                if {'pocket/agp/probe/R$string.class','pocket/agp/probe/R$layout.class'}<=set(z.namelist()):rjars.append(f)
+        assert linked and rjars,(linked,rjars)
+        dump=subprocess.check_output([sys.argv[2],'dump','resources',str(linked[0])],text=True)
+        for marker in ('pocket_message','pocket_accent','activity_main','Made on Mobile - AGP Resources'): assert marker in dump,marker
+        manifest=subprocess.check_output([sys.argv[2],'dump','xmltree',str(linked[0]),'--file','AndroidManifest.xml'],text=True)
+        assert 'pocket.agp.probe' in manifest and 'targetSdkVersion' in manifest and 'activity' in manifest
+        print('POCKET_AGP_RESOURCE_HOST_PASS',linked[0],rjars[0])
+        PYCODE
+        }
+        run_agp "$PWD/host/agp-bootstrap-cache" --write-verification-metadata sha256 | tee reports/agp-bootstrap.txt
+        verify_agp reports/agp-bootstrap.txt
+        cp "$p/gradle/verification-metadata.xml" lab/assets/agp-verification.xml
+        cp lab/assets/agp-verification.xml reports/agp-verification.xml
+        python3 - <<'PYCODE'
+        import xml.etree.ElementTree as E
+        import re
+        root=E.parse('lab/assets/agp-verification.xml').getroot()
+        ns={'v':root.tag.split('}')[0][1:]}
+        hashes=[h.get('value') for c in root.findall('.//v:component',ns) if (c.get('group'),c.get('name'),c.get('version'))==('com.android.tools.build','gradle','8.10.1') for a in c.findall('v:artifact',ns) if a.get('name')=='gradle-8.10.1.jar' for h in a.findall('v:sha256',ns)]
+        assert hashes and all(re.fullmatch('[0-9a-f]{64}',h) for h in hashes),hashes
+        PYCODE
+        rm -rf "$p/.gradle" "$p/build" "$p/app/build"
+        run_agp "$PWD/host/agp-strict-cache" --dependency-verification=strict | tee reports/agp-online.txt
+        verify_agp reports/agp-online.txt
+        grep -F 'https://dl.google.com/dl/android/maven2/' reports/agp-online.txt
+        # Recreate project state to prove reuse of only Gradle's persistent dependency cache.
+        rm -rf "$p/.gradle" "$p/build" "$p/app/build"
+        run_agp "$PWD/host/agp-strict-cache" --offline --dependency-verification=strict | tee reports/agp-offline.txt
+        verify_agp reports/agp-offline.txt
+        if grep -F 'Downloading https://' reports/agp-offline.txt; then exit 1; fi
+        # Export only relocatable Gradle dependency cache, never host transforms or native tools.
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        from zipfile import ZipFile, ZIP_DEFLATED
+        import hashlib
+        src=Path('host/agp-strict-cache/caches/modules-2')
+        assert (src/'files-2.1').is_dir() and (src/'metadata-2.107').is_dir()
+        out=Path('lab/assets/agp-cache-seed.zip')
+        paths=[p for p in sorted(src.rglob('*')) if p.is_file() and not p.is_symlink() and not p.name.endswith('.lock') and p.name!='gc.properties']
+        assert paths and len(paths)<=30000 and sum(p.stat().st_size for p in paths)<=1024**3
+        with ZipFile(out,'w',ZIP_DEFLATED,compresslevel=6) as z:
+            for p in paths:z.write(p,'modules-2/'+p.relative_to(src).as_posix())
+        digest=hashlib.sha256(out.read_bytes()).hexdigest()
+        Path('lab/assets/agp-cache-seed-sha256.txt').write_text(digest+'\n')
+        Path('reports/agp-cache-seed-sha256.txt').write_text(digest+'\n')
+        print('AGP seed bytes:',out.stat().st_size,'entries:',len(paths))
+        PYCODE
+        mkdir -p host/agp-relocated-cache/caches
+        unzip -q lab/assets/agp-cache-seed.zip -d host/agp-relocated-cache/caches
+        rm -rf "$p/.gradle" "$p/build" "$p/app/build"
+        run_agp "$PWD/host/agp-relocated-cache" --offline --dependency-verification=strict | tee reports/agp-relocated-offline.txt
+        verify_agp reports/agp-relocated-offline.txt
+        if grep -F 'Downloading https://' reports/agp-relocated-offline.txt; then exit 1; fi
+        printf '%s\n' POCKET_AGP_RESOURCE_RELOCATED_CACHE_HOST_PASS | tee reports/agp-relocated-cache-pass.txt
+        printf '%s\n' POCKET_AGP_HOST_PASS | tee reports/agp-host-pass.txt
+    - name: Build sign and verify Gradle Lab APK
+      shell: bash
+      run: |
+        set -euo pipefail
+        "$BUILD_TOOLS/aapt2" compile --dir lab/res -o lab/compiled.zip
+        "$BUILD_TOOLS/aapt2" link -o lab/base.apk -I "$ANDROID_JAR" --manifest lab/AndroidManifest.xml -A lab/assets lab/compiled.zip
+        javac --release 8 -classpath "$ANDROID_JAR" -d lab/classes lab/src/com/pocketstudio/gradlelab/agpresourcelab/MainActivity.java
+        mapfile -t classes < <(find lab/classes -name '*.class' -type f | sort)
+        test "${#classes[@]}" -gt 0
+        "$BUILD_TOOLS/d8" --min-api 30 --lib "$ANDROID_JAR" --output lab/dex "${classes[@]}"
+        python3 - <<'PYCODE'
+        from zipfile import ZipFile, ZIP_STORED
+        from pathlib import Path
+        with ZipFile('lab/base.apk','a') as z:
+            z.write('lab/dex/classes.dex','classes.dex',compress_type=ZIP_STORED)
+            for p in sorted(Path('lab/native').glob('*.so')): z.write(p,'lib/arm64-v8a/'+p.name,compress_type=ZIP_STORED)
+        PYCODE
+        "$BUILD_TOOLS/zipalign" -P 16 -f 4 lab/base.apk lab/aligned.apk
+        keytool -genkeypair -keystore lab/test-key.jks -storepass android -keypass android -alias pockettest -dname 'CN=Pocket Studio Gradle Lab Test' -keyalg RSA -keysize 2048 -validity 3650 -storetype JKS -noprompt
+        apk=output/PocketStudio-Phase3C5D2-AGPResourceLab.apk
+        "$BUILD_TOOLS/apksigner" sign --ks lab/test-key.jks --ks-pass pass:android --key-pass pass:android --out "$apk" lab/aligned.apk
+        "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" | tee reports/signing.txt
+        "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+        "$BUILD_TOOLS/aapt" dump permissions "$apk" | tee reports/permissions.txt
+        grep -F android.permission.INTERNET reports/permissions.txt
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        from zipfile import ZipFile
+        import hashlib
+        with ZipFile('output/PocketStudio-Phase3C5D2-AGPResourceLab.apk') as z:
+            assert z.testzip() is None
+            assert 'classes.dex' in z.namelist()
+            assert 'lib/arm64-v8a/libpocket_aapt2.so' in z.namelist()
+            assert not any(n.startswith('assets/') and n.endswith('.jar') for n in z.namelist())
+            assert 'assets/maven-verification.xml' in z.namelist()
+            assert 'assets/agp-verification.xml' in z.namelist() and 'assets/agp-sdk36.zip' in z.namelist()
+            assert 'assets/agp-cache-seed.zip' in z.namelist() and 'assets/agp-cache-seed-sha256.txt' in z.namelist()
+            for p in Path('lab/native').glob('*.so'): assert hashlib.sha256(z.read('lib/arm64-v8a/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
+            for p in Path('lab/assets').iterdir(): assert hashlib.sha256(z.read('assets/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p
+        print('APK native libraries and assets match source bytes')
+        PYCODE
+        sha256sum "$apk" > reports/SHA256SUMS.txt
+    - name: Upload APK only
+      uses: actions/upload-artifact@v4
+      with:
+        name: PocketStudio-Phase3C5D2-AGPResourceLab-APK
+        path: output/PocketStudio-Phase3C5D2-AGPResourceLab.apk
+        if-no-files-found: error
+        retention-days: 7
+    - name: Upload separate verification reports
+      uses: actions/upload-artifact@v4
+      with:
+        name: PocketStudio-Phase3C5D2-Reports
+        path: reports/
+        if-no-files-found: error
+        retention-days: 7
