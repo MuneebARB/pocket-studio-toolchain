@@ -1,0 +1,331 @@
+name: Pocket Studio V1
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@v4
+        with:
+          path: v1-inputs
+          key: pocket-v1-inputs-16290478564-16525862220
+      - name: Restore pinned verified build inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p v1-inputs
+          download() {
+            local id="$1" sha="$2" dest="v1-inputs/$1.zip"
+            if ! echo "$sha  $dest" | sha256sum -c -; then
+              rm -f "$dest"
+              curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" -o "$dest"
+              echo "$sha  $dest" | sha256sum -c -
+            fi
+          }
+          download 16290478564 1b6eb2d8e46631a1d5a833db940bfdd3613655316d722a25f43ee806d303148f
+          download 16525862220 ddc2b69175e980710a8d6b04b46518968c46f699194b05ac6666f6b52820e4e4
+      - name: Restore existing Flutter workspace and Android tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import subprocess, zipfile, yaml, shutil
+          from pathlib import Path
+          def pinned(sha,path):
+              return subprocess.check_output(['git','show',sha+':'+path],text=True)
+          f=pinned('e487997a74b1687e9ab3bfa377c7df00c04f38af','.github/workflows/build-pocket-phase3b2.yml')
+          d=pinned('5e81d76d5156f5efb34198198534d38e33cdd26e','.github/workflows/build-pocket-phase3c5d2-agp-resources.yml')
+          steps=yaml.load(f,Loader=yaml.BaseLoader)['jobs']['build']['steps']
+          for label,file in [('Prepare official Flutter and Android tools','prepare.sh'),('Write Pocket Studio source (Phase 0 and 1B preserved)','source.sh')]:
+              Path(file).write_text(next(s['run'] for s in steps if s['name']==label))
+          ds=yaml.load(d,Loader=yaml.BaseLoader)['jobs']['build-gradle-lab']['steps']
+          s=next(s['run'] for s in ds if s['name']=='Generate standalone Gradle Project Lab with verified fixtures')
+          java=s.split("<<'JAVA'\n",1)[1].split('\nJAVA\n',1)[0]+'\n'
+          assert 'class MainActivity extends Activity' in java
+          Path('AndroidTools.java.txt').write_text(java)
+          def extract(outer,filename,dest):
+              with zipfile.ZipFile(outer) as z:
+                  names=[n for n in z.namelist() if n.split('/')[-1]==filename]
+                  assert len(names)==1,names
+                  with z.open(names[0]) as src,open(dest,'wb') as dst: shutil.copyfileobj(src,dst)
+          extract('v1-inputs/16290478564.zip','PocketStudio-Phase3B2-Fix2.apk','flutter-old.apk')
+          extract('v1-inputs/16525862220.zip','PocketStudio-Phase3C5D2-AGPResourceLab.apk','android-old.apk')
+          extract('v1-inputs/16290478564.zip','package-catalog.json','catalog.json')
+          with zipfile.ZipFile('flutter-old.apk') as z:
+              mapping={'libpocket_dartvm.so':'bin/dartvm','libpocket_aotruntime.so':'bin/dartaotruntime','libpocket_frontend.so':'bin/snapshots/frontend_server_aot.dart.snapshot','libpocket_dartdev.so':'bin/snapshots/dartdev_aot.dart.snapshot'}
+              for lib,name in mapping.items():
+                  p=Path('sdk-artifact/dart-sdk',name);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(z.read('lib/arm64-v8a/'+lib))
+              for n in ['flutter-compiler-inputs.zip','preview-template.apk','DART-LICENSE.txt']:
+                  p=Path('sdk-artifact/DART-LICENSE.txt') if n=='DART-LICENSE.txt' else Path(n)
+                  with z.open('assets/'+n) as src,p.open('wb') as dst: shutil.copyfileobj(src,dst)
+          PY
+          bash prepare.sh
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          bash source.sh
+      - name: Integrate one workspace and persistent SDK packs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile, hashlib, shutil
+          root=Path('pocket_studio/android/app/src/main')
+          assets=root/'assets';libs=root/'jniLibs/arm64-v8a'
+          packs=Path('toolpacks');packs.mkdir()
+          names=['pocket-java-runtime.zip','gradle-8.14.3-bin.zip','agp-sdk36.zip','agp-cache-seed.zip','flutter-compiler-inputs.zip','preview-template.apk']
+          with zipfile.ZipFile('android-old.apk') as z:
+              for n in z.namelist():
+                  if n.startswith('assets/') and not n.endswith('/'):
+                      rel=Path(n).relative_to('assets');assert '..' not in rel.parts
+                      p=assets/rel;p.parent.mkdir(parents=True,exist_ok=True)
+                  elif n.startswith('lib/arm64-v8a/') and n.endswith('.so'):
+                      p=libs/Path(n).name
+                  else:continue
+                  if p.exists():
+                      assert p.read_bytes()==z.read(n),str(p)
+                      continue
+                  with z.open(n) as src,p.open('wb') as dst:shutil.copyfileobj(src,dst)
+          for n in names:shutil.move(str(assets/n),str(packs/n))
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          assert sha(packs/'gradle-8.14.3-bin.zip')=='bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531'
+          for n in ['agp-sdk36','agp-cache-seed']:
+              assert sha(packs/(n+'.zip'))==(assets/(n+'-sha256.txt')).read_text().strip()
+          assert sha(libs/'libpocket_aapt2.so')=='2631807da8521ee07e8c9dc42bcfd12a3d53f703170ec0725058cbfdcd1748b4'
+          (assets/'pocket-packs.tsv').write_text(''.join(f'{n}\t{sha(packs/n)}\t{(packs/n).stat().st_size}\n' for n in names))
+          java=root/'java/com/pocketstudio/gradlelab/agpresourcelab';java.mkdir(parents=True,exist_ok=True)
+          s=Path('AndroidTools.java.txt').read_text().replace('getAssets().open(', 'PackStore.open(this, ')
+          s=s.replace('Pocket Studio | AGP Resource Lab','Android tools & diagnostics').replace('PHASE 3C5D2 • AGP 8.10.1','Pocket Studio V1 • AGP 8.10.1').replace('AGP cache included.','Import SDK packs first.')
+          (java/'MainActivity.java').write_text(s)
+          k=root/'kotlin/com/pocketstudio/pocket_studio/MainActivity.kt'
+          s=k.read_text()
+          for n in ['preview-template.apk','flutter-compiler-inputs.zip']:
+              assert 'assets.open("'+n+'")' in s
+              s=s.replace('assets.open("'+n+'")','com.pocketstudio.gradlelab.agpresourcelab.PackStore.open(this, "'+n+'")')
+          anchor='when (call.method) {'
+          assert s.count(anchor)==1
+          s=s.replace(anchor,anchor+'\n                "androidTools" -> { startActivity(Intent(this, com.pocketstudio.gradlelab.agpresourcelab.MainActivity::class.java)); result.success(null) }\n                "sdkManager" -> { startActivity(Intent(this, com.pocketstudio.gradlelab.agpresourcelab.PackActivity::class.java)); result.success(null) }')
+          k.write_text(s)
+          dart=Path('pocket_studio/lib/main.dart')
+          s=dart.read_text();anchor="appBar: AppBar(title: const Text('Pocket Studio | Engine Lab')),"
+          assert s.count(anchor)==1
+          s=s.replace(anchor,"appBar: AppBar(title: const Text('Pocket Studio'), actions: [IconButton(tooltip: 'SDK manager', onPressed: busy ? null : () async { await channel.invokeMethod<void>('sdkManager'); }, icon: const Icon(Icons.download)), IconButton(tooltip: 'Android tools', onPressed: busy ? null : () async { await channel.invokeMethod<void>('androidTools'); }, icon: const Icon(Icons.build))]),")
+          s=s.replace('PHASE 3B2 FIX 2 • OFFICIAL PUB','V1 • Dart / Flutter workspace')
+          dart.write_text(s)
+          test=Path('pocket_studio/test/widget_test.dart');test.write_text(test.read_text().replace('Pocket Studio | Engine Lab','Pocket Studio'))
+          gradle=Path('pocket_studio/android/app/build.gradle.kts')
+          s=gradle.read_text().replace('com.pocketstudio.pocket_studio.phase3b2fix2','com.pocketstudio.ide').replace('minSdk = 26','minSdk = 30').replace('**/libpocket_*.so','**/*.so')
+          assert 'applicationId = "com.pocketstudio.ide"' in s
+          gradle.write_text(s)
+          manifest=root/'AndroidManifest.xml'
+          s=manifest.read_text().replace('Pocket Studio 3B2 Fix 2','Pocket Studio')
+          assert '</application>' in s
+          s=s.replace('</application>','<activity android:name="com.pocketstudio.gradlelab.agpresourcelab.MainActivity" android:exported="false" android:theme="@android:style/Theme.Material.NoActionBar" /><activity android:name="com.pocketstudio.gradlelab.agpresourcelab.PackActivity" android:exported="false" android:theme="@android:style/Theme.Material.NoActionBar" /></application>',1)
+          q='<package android:name="com.pocketstudio.gradlelab.agpresourcelab" /><package android:name="com.pocketstudio.pocket_studio.phase3b2fix2" />'
+          s=s.replace('<queries>','<queries>'+q,1) if '<queries>' in s else s.replace('</manifest>','<queries>'+q+'</queries></manifest>')
+          manifest.write_text(s)
+          PY
+          java=pocket_studio/android/app/src/main/java/com/pocketstudio/gradlelab/agpresourcelab
+          cat > "$java/PackStore.java" <<'JAVA'
+          package com.pocketstudio.gradlelab.agpresourcelab;
+          import android.content.Context;
+          import java.io.*;
+          import java.security.MessageDigest;
+          import java.util.*;
+          import java.util.zip.*;
+          import java.nio.file.Files;
+          public final class PackStore {
+              static Map<String,String[]> specs(Context c)throws Exception{
+                  Map<String,String[]> out=new LinkedHashMap<>();
+                  try(BufferedReader r=new BufferedReader(new InputStreamReader(c.getAssets().open("pocket-packs.tsv"),"UTF-8"))){
+                      for(String l;(l=r.readLine())!=null;){String[] p=l.split("\t");if(p.length!=3||!p[0].matches("[A-Za-z0-9_.-]+")||!p[1].matches("[0-9a-f]{64}"))throw new IOException("Invalid pack index");out.put(p[0],p);}
+                  }return out;
+              }
+              static File dir(Context c)throws IOException{
+                  File d=new File(c.getFilesDir(),"toolpacks-v1");
+                  if(!d.isDirectory()&&!d.mkdirs())throw new IOException("Cannot create SDK storage");
+                  return d;
+              }
+              static File path(Context c,String[] s)throws IOException{return new File(dir(c),s[1]+".pack");}
+              static boolean valid(File f,String[] s)throws Exception{
+                  if(!f.isFile()||f.length()!=Long.parseLong(s[2]))return false;
+                  MessageDigest md=MessageDigest.getInstance("SHA-256");
+                  try(InputStream in=new FileInputStream(f)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)md.update(b,0,n);}
+                  StringBuilder h=new StringBuilder();for(byte x:md.digest())h.append(String.format(Locale.ROOT,"%02x",x&255));
+                  return s[1].equals(h.toString());
+              }
+              public static InputStream open(Context c,String n)throws IOException{
+                  try{
+                      String[] s=specs(c).get(n);if(s==null)return c.getAssets().open(n);
+                      File f=path(c,s);
+                      if(!valid(f,s))throw new IOException("Missing or invalid SDK pack: "+n+". Import it in SDK manager.");
+                      return new BufferedInputStream(new FileInputStream(f));
+                  }catch(IOException e){throw e;}catch(Exception e){throw new IOException(e);}
+              }
+              static void copy(InputStream in,File dst,long max)throws IOException{
+                  long total=0;byte[] b=new byte[65536];
+                  try(OutputStream out=new BufferedOutputStream(new FileOutputStream(dst))){
+                      for(int n;(n=in.read(b))!=-1;){total+=n;if(total>max)throw new IOException("Archive size limit");out.write(b,0,n);}
+                  }
+              }
+              static synchronized int importArchive(Context c,File file,int depth)throws Exception{
+                  int count=0;
+                  try(ZipFile z=new ZipFile(file)){
+                      for(String[] s:specs(c).values()){
+                          File dst=path(c,s);if(valid(dst,s))continue;
+                          ZipEntry e=z.getEntry("assets/"+s[0]);if(e==null)e=z.getEntry(s[0]);
+                          if(e==null||e.isDirectory())continue;
+                          long size=Long.parseLong(s[2]);if(e.getSize()!=size)throw new IOException("Unexpected pack size "+s[0]);
+                          if(dir(c).getUsableSpace()<size+32L*1024*1024)throw new IOException("Insufficient storage");
+                          File tmp=File.createTempFile("pack-",".tmp",dir(c));
+                          try{try(InputStream in=z.getInputStream(e)){copy(in,tmp,size);}
+                              if(!valid(tmp,s))throw new IOException("Pack SHA256 mismatch: "+s[0]);
+                              Files.move(tmp.toPath(),dst.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);count++;
+                          }finally{tmp.delete();}
+                      }
+                      if(depth==0){
+                          Enumeration<? extends ZipEntry> es=z.entries();int nested=0;
+                          while(es.hasMoreElements()){
+                              ZipEntry e=es.nextElement();String n=e.getName();
+                              if(e.isDirectory()||!(n.endsWith("AGPResourceLab.apk")||n.endsWith("Phase3B2-Fix2.apk")))continue;
+                              if(++nested>2||e.getSize()<0||e.getSize()>600L*1024*1024)throw new IOException("Unexpected nested APK");
+                              File tmp=File.createTempFile("old-",".apk",c.getCacheDir());
+                              try(InputStream in=z.getInputStream(e)){copy(in,tmp,600L*1024*1024);count+=importArchive(c,tmp,1);}finally{tmp.delete();}
+                          }
+                      }
+                  }return count;
+              }
+              static String status(Context c)throws Exception{
+                  StringBuilder b=new StringBuilder();int ok=0;
+                  for(String[] s:specs(c).values()){
+                      boolean v=valid(path(c,s),s);if(v)ok++;
+                      b.append(v?"READY  ":"MISSING  ").append(s[0]).append(" (").append(Long.parseLong(s[2])/1048576).append(" MiB)\n");
+                  }return b.append("\nVerified packs: ").append(ok).append("/").append(specs(c).size()).toString();
+              }
+          }
+          JAVA
+          cat > "$java/PackActivity.java" <<'JAVA'
+          package com.pocketstudio.gradlelab.agpresourcelab;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.widget.*;
+          import java.io.*;
+          public class PackActivity extends Activity {
+              TextView output;Button reuse,importFile,check;boolean busy;
+              @Override public void onCreate(Bundle b){
+                  super.onCreate(b);
+                  getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  LinearLayout root=new LinearLayout(this);root.setOrientation(1);root.setPadding(24,24,24,24);root.setBackgroundColor(0xff101817);
+                  root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets x=i.getInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.displayCutout());v.setPadding(24+x.left,24+x.top,24+x.right,24+x.bottom);return i;});
+                  TextView title=new TextView(this);title.setText("SDK manager");title.setTextSize(26);title.setTextColor(Color.WHITE);root.addView(title);
+                  TextView note=new TextView(this);note.setText("Reuse previous APKs or import the optional SDK pack ZIP. Files are verified before use. Keep this app installed to retain packs.");note.setTextColor(Color.WHITE);root.addView(note);
+                  reuse=new Button(this);reuse.setText("Reuse installed engines");root.addView(reuse);
+                  importFile=new Button(this);importFile.setText("Import old APK / ZIP");root.addView(importFile);
+                  check=new Button(this);check.setText("Check verified packs");root.addView(check);
+                  output=new TextView(this);output.setTextColor(0xff80cbc4);output.setTextIsSelectable(true);ScrollView scroll=new ScrollView(this);scroll.addView(output);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));setContentView(root);root.requestApplyInsets();
+                  reuse.setOnClickListener(v->run(()->{
+                      StringBuilder msg=new StringBuilder();
+                      for(String pkg:new String[]{"com.pocketstudio.gradlelab.agpresourcelab","com.pocketstudio.pocket_studio.phase3b2fix2"}){
+                          try{File apk=new File(getPackageManager().getApplicationInfo(pkg,0).sourceDir);msg.append(pkg).append(": imported ").append(PackStore.importArchive(this,apk,0)).append(" packs\n");}
+                          catch(Exception e){msg.append(pkg).append(": ").append(e.getMessage()).append("\nUse manual import if needed.\n");}
+                      }return msg.toString();
+                  }));
+                  importFile.setOnClickListener(v->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("*/*");startActivityForResult(i,901);});
+                  check.setOnClickListener(v->run(()->""));run(()->"");
+              }
+              interface Work{String execute()throws Exception;}
+              void run(Work w){
+                  if(busy)return;busy=true;reuse.setEnabled(false);importFile.setEnabled(false);check.setEnabled(false);output.setText("Checking / importing verified packs...");
+                  new Thread(()->{String result;try{result=w.execute()+"\n"+PackStore.status(this);}catch(Exception e){result="Import error: "+e;}
+                      final String r=result;runOnUiThread(()->{busy=false;reuse.setEnabled(true);importFile.setEnabled(true);check.setEnabled(true);output.setText(r);});
+                  },"pocket-pack-import").start();
+              }
+              @Override protected void onActivityResult(int request,int result,Intent data){
+                  super.onActivityResult(request,result,data);
+                  if(request==901&&result==RESULT_OK&&data!=null&&data.getData()!=null)run(()->{
+                      File tmp=File.createTempFile("import-",".zip",getCacheDir());
+                      try(InputStream in=getContentResolver().openInputStream(data.getData())){
+                          if(in==null)throw new IOException("Cannot open selection");
+                          PackStore.copy(in,tmp,900L*1024*1024);
+                          return "New verified packs: "+PackStore.importArchive(this,tmp,0);
+                      }finally{tmp.delete();}
+                  });
+              }
+          }
+          JAVA
+          mkdir -p java-check
+          javac --release 8 -classpath "$ANDROID_HOME/platforms/android-36/android.jar" -d java-check "$java/"*.java
+      - name: Analyze test and build unified APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd pocket_studio
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build apk --release --target-platform android-arm64 --build-number "$GITHUB_RUN_NUMBER" --build-name "1.0.$GITHUB_RUN_NUMBER"
+          mkdir -p ../release
+          cp build/app/outputs/flutter-apk/app-release.apk ../release/PocketStudio-V1.apk
+      - name: Sign and verify APK
+        env:
+          POCKET_KEYSTORE: ${{ secrets.POCKET_KEYSTORE_B64 }}
+          POCKET_PASSWORD: ${{ secrets.POCKET_KEYSTORE_PASSWORD }}
+          POCKET_ALIAS: ${{ secrets.POCKET_KEY_ALIAS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          apk=release/PocketStudio-V1.apk
+          if [ -n "$POCKET_KEYSTORE" ] && [ -n "$POCKET_PASSWORD" ] && [ -n "$POCKET_ALIAS" ]; then
+            trap 'rm -f "$RUNNER_TEMP/pocket-owner.jks"' EXIT
+            printf '%s' "$POCKET_KEYSTORE" | base64 --decode > "$RUNNER_TEMP/pocket-owner.jks"
+            chmod 600 "$RUNNER_TEMP/pocket-owner.jks"
+            "$bt/apksigner" sign --ks "$RUNNER_TEMP/pocket-owner.jks" --ks-key-alias "$POCKET_ALIAS" --ks-pass env:POCKET_PASSWORD --key-pass env:POCKET_PASSWORD --out release/signed.apk "$apk"
+            mv release/signed.apk "$apk"
+            echo 'Owner key signing configured.' > release/signing-mode.txt
+          elif [ -n "$POCKET_KEYSTORE$POCKET_PASSWORD$POCKET_ALIAS" ]; then
+            echo 'Incomplete owner signing configuration'; exit 1
+          else
+            echo "::warning::Test signing only; configure owner signing secrets before installing a permanent production baseline."
+            echo 'TEST ONLY: signing key not persistent; do not rely on in-place updates.' > release/signing-mode.txt
+          fi
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee release/certificate.txt
+          "$bt/aapt" dump badging "$apk" | grep "package: name='com.pocketstudio.ide'"
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile,hashlib
+          root=Path('pocket_studio/android/app/src/main')
+          with zipfile.ZipFile('release/PocketStudio-V1.apk') as z:
+              assert z.testzip() is None
+              for p in (root/'jniLibs/arm64-v8a').glob('*.so'):
+                  assert hashlib.sha256(z.read('lib/arm64-v8a/'+p.name)).digest()==hashlib.sha256(p.read_bytes()).digest(),p.name
+              for p in Path('toolpacks').iterdir():assert 'assets/'+p.name not in z.namelist()
+              assert z.read('assets/pocket-packs.tsv')==(root/'assets/pocket-packs.tsv').read_bytes()
+          PY
+          (cd release && sha256sum PocketStudio-V1.apk > SHA256SUMS.txt)
+          ls -lh "$apk" toolpacks/*
+      - name: Upload Pocket Studio APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketStudio-V1-APK
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload optional one-time SDK packs
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketStudio-V1-ToolPacks
+          path: toolpacks/
+          if-no-files-found: error
+          retention-days: 30
