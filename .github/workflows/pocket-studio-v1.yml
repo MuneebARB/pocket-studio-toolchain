@@ -105,6 +105,70 @@ jobs:
           java=root/'java/com/pocketstudio/gradlelab/agpresourcelab';java.mkdir(parents=True,exist_ok=True)
           s=Path('AndroidTools.java.txt').read_text().replace('getAssets().open(', 'PackStore.open(this, ')
           s=s.replace('Pocket Studio | AGP Resource Lab','Android tools & diagnostics').replace('PHASE 3C5D2 • AGP 8.10.1','Pocket Studio V1 • AGP 8.10.1').replace('AGP cache included.','Import SDK packs first.')
+          assert s.count("private TextView console, status;")==1
+          s=s.replace("private TextView console, status;","private TextView console, status;\n    private ScrollView scroll;\n    private Button cancelBuild;\n    private volatile boolean running, cancelled;\n    private long startedAt;\n    private String stageName=\"Ready\";\n    private final android.os.Handler heartbeat=new android.os.Handler(android.os.Looper.getMainLooper());\n    private final Runnable tick=new Runnable(){\n        @Override public void run(){\n            if(!running)return;\n            status.setText((cancelled?\"CANCELLING\":\"RUNNING\")+\" | \"+((SystemClock.elapsedRealtime()-startedAt)/1000)+\" s | \"+stageName);\n            heartbeat.postDelayed(this,1000);\n        }\n    };\n    private void showLog(String value){\n        last=value;\n        console.setText(value.length()>24000?value.substring(0,1800)+\"\\n... earlier output omitted on screen; copy diagnostics ...\\n\"+value.substring(value.length()-21000):value);\n        scroll.post(()->scroll.fullScroll(android.view.View.FOCUS_DOWN));\n    }\n    private void checkCancelled()throws IOException{\n        if(cancelled)throw new IOException(\"Build cancelled by user\");\n    }\n    private void stage(String name)throws IOException{\n        checkCancelled();\n        log.append(\"\\n[STAGE] \").append(name).append('\\n');\n        final String snapshot=log.toString();\n        runOnUiThread(()->{stageName=name;showLog(snapshot);});\n    }\n    private void stopRequested(){\n        if(!running)return;\n        cancelled=true;cancelBuild.setEnabled(false);stageName=\"Stopping primary process\";\n    }\n    @Override public void onBackPressed(){\n        if(running){new android.app.AlertDialog.Builder(this).setMessage(\"A build is running. Cancel it first?\").setNegativeButton(\"Keep running\",null).setPositiveButton(\"Cancel build\",(dialog,which)->stopRequested()).show();return;}\n        super.onBackPressed();\n    }\n    @Override protected void onDestroy(){heartbeat.removeCallbacks(tick);if(running)cancelled=true;super.onDestroy();}\n    private String clipboardReport(){\n        String report=last;\n        return report.length()>180000?report.substring(0,16000)+\"\\n[Clipboard limit: middle omitted]\\n\"+report.substring(report.length()-160000):report;\n    }")
+          assert s.count("Button copy = new Button(this);")==1
+          s=s.replace("Button copy = new Button(this);","cancelBuild=new Button(this);cancelBuild.setText(\"Cancel build\");cancelBuild.setEnabled(false);root.addView(cancelBuild);cancelBuild.setOnClickListener(v->stopRequested());\n        Button copy = new Button(this);")
+          assert s.count("ScrollView sc = new ScrollView(this);")==1
+          s=s.replace("ScrollView sc = new ScrollView(this);","ScrollView sc = new ScrollView(this);scroll=sc;")
+          assert s.count("ClipData.newPlainText(\"Gradle diagnostics\",last)")==1
+          s=s.replace("ClipData.newPlainText(\"Gradle diagnostics\",last)","ClipData.newPlainText(\"Gradle diagnostics\",clipboardReport())")
+          assert s.count("private void start(int mode) {")==1
+          s=s.replace("private void start(int mode) {","private void start(int mode) {\n        if(running)return;running=true;cancelled=false;startedAt=SystemClock.elapsedRealtime();stageName=\"Preparing toolchain\";cancelBuild.setEnabled(true);heartbeat.removeCallbacks(tick);heartbeat.post(tick);")
+          assert s.count("status.setText(\"RUNNING\"); console.setText(\"Preparing JDK and Gradle. Running local tools...\");")==1
+          s=s.replace("status.setText(\"RUNNING\"); console.setText(\"Preparing JDK and Gradle. Running local tools...\");","status.setText(\"RUNNING\"); showLog(\"Preparing JDK and Gradle. Running local tools...\");")
+          assert s.count("} pass=true; } catch (Throwable e)")==1
+          s=s.replace("} pass=true; } catch (Throwable e)","} checkCancelled(); pass=true; } catch (Throwable e)")
+          assert s.count("runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?\"PASS\":\"FAIL\"); status.setTextColor(ok?0xff69dfa4:0xffef7777);")==1
+          s=s.replace("runOnUiThread(() -> { last=report; console.setText(report); status.setText(ok?\"PASS\":\"FAIL\"); status.setTextColor(ok?0xff69dfa4:0xffef7777);","runOnUiThread(() -> { running=false;heartbeat.removeCallbacks(tick);cancelBuild.setEnabled(false);showLog(report);status.setText(cancelled?\"CANCELLED\":ok?\"PASS\":\"FAIL\"); status.setTextColor(ok?0xff69dfa4:0xffef7777);")
+          assert s.count("private void prepare() throws Exception {")==1
+          s=s.replace("private void prepare() throws Exception {","private void prepare() throws Exception {\n        stage(\"Verify and prepare JDK\");")
+          assert s.count("if (!marker.isFile()) {")==1
+          s=s.replace("if (!marker.isFile()) {","if (!marker.isFile()) {\n            stage(\"Extract Java runtime (first use)\");")
+          assert s.count("File dist=new File(getFilesDir(),\"gradle-dist-8.14.3\");")==1
+          s=s.replace("File dist=new File(getFilesDir(),\"gradle-dist-8.14.3\");","stage(\"Verify Gradle distribution\");\n        File dist=new File(getFilesDir(),\"gradle-dist-8.14.3\");")
+          assert s.count("if(!ready.isFile() || !gradleJar.isFile()) {")==1
+          s=s.replace("if(!ready.isFile() || !gradleJar.isFile()) {","if(!ready.isFile() || !gradleJar.isFile()) {\n            stage(\"Extract Gradle (first use)\");")
+          assert s.count("private File prepareAgpSdk() throws Exception {")==1
+          s=s.replace("private File prepareAgpSdk() throws Exception {","private File prepareAgpSdk() throws Exception {\n        stage(\"Verify Android SDK platform\");")
+          assert s.count("File archive=new File(work,\"agp-sdk36.zip\"); copyAsset(\"agp-sdk36.zip\",archive);")==1
+          s=s.replace("File archive=new File(work,\"agp-sdk36.zip\"); copyAsset(\"agp-sdk36.zip\",archive);","stage(\"Extract Android SDK (first use)\");\n            File archive=new File(work,\"agp-sdk36.zip\"); copyAsset(\"agp-sdk36.zip\",archive);")
+          assert s.count("private void seedAgpCache(File cache) throws Exception {")==1
+          s=s.replace("private void seedAgpCache(File cache) throws Exception {","private void seedAgpCache(File cache) throws Exception {\n        stage(\"Verify AGP dependency cache\");")
+          assert s.count("File stage=new File(getFilesDir(),\"agp-seed-staging\");")==1
+          s=s.replace("File stage=new File(getFilesDir(),\"agp-seed-staging\");","stage(\"Import AGP cache (first use)\");\n        File stage=new File(getFilesDir(),\"agp-seed-staging\");")
+          assert s.count("private void verifyResourceOutput(File intermediates,File aapt) throws Exception {")==1
+          s=s.replace("private void verifyResourceOutput(File intermediates,File aapt) throws Exception {","private void verifyResourceOutput(File intermediates,File aapt) throws Exception {\n        stage(\"Verify linked resources and generated R classes\");")
+          assert s.count("while((n=zip.read(b))!=-1){")==2
+          s=s.replace("while((n=zip.read(b))!=-1){","while((n=zip.read(b))!=-1){checkCancelled();")
+          assert s.count("while((n=z.read(b))!=-1){")==2
+          s=s.replace("while((n=z.read(b))!=-1){","while((n=z.read(b))!=-1){checkCancelled();")
+          assert s.count("while((n=in.read(b))!=-1)md.update(b,0,n);")==2
+          s=s.replace("while((n=in.read(b))!=-1)md.update(b,0,n);","while((n=in.read(b))!=-1){checkCancelled();md.update(b,0,n);}")
+          assert s.count("while((k=in.read(b))!=-1)out.write(b,0,k);")==1
+          s=s.replace("while((k=in.read(b))!=-1)out.write(b,0,k);","while((k=in.read(b))!=-1){checkCancelled();out.write(b,0,k);}")
+          assert s.count("File staged=new File(stage,\"modules-2\");")==1
+          s=s.replace("File staged=new File(stage,\"modules-2\");","checkCancelled();\n        File staged=new File(stage,\"modules-2\");")
+          assert s.count("private String runChecked(String label,boolean gradle,int expected,String... args) throws Exception {")==1
+          s=s.replace("private String runChecked(String label,boolean gradle,int expected,String... args) throws Exception {","private String runChecked(String label,boolean gradle,int expected,String... args) throws Exception {\n        stage(label);")
+          assert s.count("runOnUiThread(() -> {console.setText(progress); last=progress;});")==1
+          s=s.replace("runOnUiThread(() -> {console.setText(progress); last=progress;});","runOnUiThread(() -> showLog(progress));\n        checkCancelled();")
+          assert s.count("long limit=agpActive?3600000L:600000L;")==1
+          s=s.replace("long limit=agpActive?3600000L:600000L;","long limit=agpActive&&gradle?3600000L:gradle?600000L:120000L;\n            long lastSize=-1,lastChange=start,lastUpdate=0;")
+          assert s.count("if(proc.waitFor(5,TimeUnit.SECONDS)){code=proc.exitValue();break;}")==1
+          s=s.replace("if(proc.waitFor(5,TimeUnit.SECONDS)){code=proc.exitValue();break;}","if(cancelled){log.append(\"Cancellation requested; terminating primary process.\\n\");proc.destroyForcibly();proc.waitFor(5,TimeUnit.SECONDS);break;}\n                if(proc.waitFor(1,TimeUnit.SECONDS)){code=proc.exitValue();break;}")
+          assert s.count("if(agpActive){\n                    String tail=")==1
+          s=s.replace("if(agpActive){\n                    String tail=","long now=SystemClock.elapsedRealtime(), size=output.length();\n                if(size!=lastSize){lastSize=size;lastChange=now;}\n                if(now-lastUpdate>=3000){lastUpdate=now;\n                    String tail=")
+          assert s.count("final String update=progress+\"\\nElapsed: \"+(elapsed/1000)+\" s; output bytes: \"+output.length()+\"\\n--- LIVE LOG TAIL ---\\n\"+tail;")==1
+          s=s.replace("final String update=progress+\"\\nElapsed: \"+(elapsed/1000)+\" s; output bytes: \"+output.length()+\"\\n--- LIVE LOG TAIL ---\\n\"+tail;","final String update=progress+\"\\nElapsed: \"+(elapsed/1000)+\" s; output bytes: \"+size+\"; seconds since new output: \"+((now-lastChange)/1000)+\"\\n--- LIVE LOG TAIL ---\\n\"+tail;")
+          assert s.count("runOnUiThread(()->{console.setText(update);last=update;});")==1
+          s=s.replace("runOnUiThread(()->{console.setText(update);last=update;});","runOnUiThread(()->showLog(update));")
+          assert s.count("require(code==expected,label+\" unexpected exit code:")==1
+          s=s.replace("require(code==expected,label+\" unexpected exit code:","checkCancelled();require(code==expected,label+\" unexpected exit code:")
+          assert s.count("try { require(child.waitFor(60,TimeUnit.SECONDS),\"AAPT2 dump timeout\"); require(child.exitValue()==0,\"AAPT2 dump failed\"); }")==1
+          s=s.replace("try { require(child.waitFor(60,TimeUnit.SECONDS),\"AAPT2 dump timeout\"); require(child.exitValue()==0,\"AAPT2 dump failed\"); }","try { long until=SystemClock.elapsedRealtime()+60000; while(!child.waitFor(1,TimeUnit.SECONDS)){checkCancelled();require(SystemClock.elapsedRealtime()<until,\"AAPT2 dump timeout\");}checkCancelled();require(child.exitValue()==0,\"AAPT2 dump failed\"); }")
+          assert s.count("POCKET AGP RESOURCE LAB 3C5D2\\nAndroid API:")==1
+          s=s.replace("POCKET AGP RESOURCE LAB 3C5D2\\nAndroid API:","POCKET STUDIO V1 RESOURCE DIAGNOSTICS\\nAndroid API:")
           (java/'MainActivity.java').write_text(s)
           k=root/'kotlin/com/pocketstudio/pocket_studio/MainActivity.kt'
           s=k.read_text()
@@ -129,7 +193,7 @@ jobs:
           manifest=root/'AndroidManifest.xml'
           s=manifest.read_text().replace('Pocket Studio 3B2 Fix 2','Pocket Studio')
           assert '</application>' in s
-          s=s.replace('</application>','<activity android:name="com.pocketstudio.gradlelab.agpresourcelab.MainActivity" android:exported="false" android:theme="@android:style/Theme.Material.NoActionBar" /><activity android:name="com.pocketstudio.gradlelab.agpresourcelab.PackActivity" android:exported="false" android:theme="@android:style/Theme.Material.NoActionBar" /></application>',1)
+          s=s.replace('</application>','<activity android:name="com.pocketstudio.gradlelab.agpresourcelab.MainActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@android:style/Theme.Material.NoActionBar" /><activity android:name="com.pocketstudio.gradlelab.agpresourcelab.PackActivity" android:exported="false" android:theme="@android:style/Theme.Material.NoActionBar" /></application>',1)
           q='<package android:name="com.pocketstudio.gradlelab.agpresourcelab" /><package android:name="com.pocketstudio.pocket_studio.phase3b2fix2" />'
           s=s.replace('<queries>','<queries>'+q,1) if '<queries>' in s else s.replace('</manifest>','<queries>'+q+'</queries></manifest>')
           manifest.write_text(s)
