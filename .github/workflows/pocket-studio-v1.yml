@@ -12,6 +12,30 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Verify permanent owner signing configuration
+        env:
+          POCKET_KEYSTORE: ${{ secrets.POCKET_KEYSTORE_B64 }}
+          POCKET_PASSWORD: ${{ secrets.POCKET_KEYSTORE_PASSWORD }}
+          POCKET_ALIAS: ${{ secrets.POCKET_KEY_ALIAS }}
+          POCKET_SIGNER: ${{ secrets.POCKET_SIGNER_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "$POCKET_KEYSTORE" ] || [ -z "$POCKET_PASSWORD" ] || [ -z "$POCKET_ALIAS" ] || [ -z "$POCKET_SIGNER" ]; then
+            echo "::error::Permanent signing is required. Run the owner setup script once before building."
+            exit 1
+          fi
+          [[ "$POCKET_SIGNER" =~ ^[0-9a-f]{64}$ ]]
+          key="$(mktemp "$RUNNER_TEMP/pocket-check-XXXXXX")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$POCKET_KEYSTORE" | base64 --decode > "$key"
+          actual="$(keytool -exportcert -storetype PKCS12 -keystore "$key" -alias "$POCKET_ALIAS" -storepass:env POCKET_PASSWORD | sha256sum | cut -d' ' -f1)"
+          if [ "$actual" != "$POCKET_SIGNER" ]; then
+            echo "::error::Signing certificate does not match the configured owner fingerprint."
+            exit 1
+          fi
+          echo "Permanent owner signing configuration verified."
       - uses: actions/cache@v4
         with:
           path: v1-inputs
@@ -346,25 +370,27 @@ jobs:
           POCKET_KEYSTORE: ${{ secrets.POCKET_KEYSTORE_B64 }}
           POCKET_PASSWORD: ${{ secrets.POCKET_KEYSTORE_PASSWORD }}
           POCKET_ALIAS: ${{ secrets.POCKET_KEY_ALIAS }}
+          POCKET_SIGNER: ${{ secrets.POCKET_SIGNER_SHA256 }}
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
           bt="$ANDROID_HOME/build-tools/36.0.0"
           apk=release/PocketStudio-V1.apk
-          if [ -n "$POCKET_KEYSTORE" ] && [ -n "$POCKET_PASSWORD" ] && [ -n "$POCKET_ALIAS" ]; then
-            trap 'rm -f "$RUNNER_TEMP/pocket-owner.jks"' EXIT
-            printf '%s' "$POCKET_KEYSTORE" | base64 --decode > "$RUNNER_TEMP/pocket-owner.jks"
-            chmod 600 "$RUNNER_TEMP/pocket-owner.jks"
-            "$bt/apksigner" sign --ks "$RUNNER_TEMP/pocket-owner.jks" --ks-key-alias "$POCKET_ALIAS" --ks-pass env:POCKET_PASSWORD --key-pass env:POCKET_PASSWORD --out release/signed.apk "$apk"
-            mv release/signed.apk "$apk"
-            echo 'Owner key signing configured.' > release/signing-mode.txt
-          elif [ -n "$POCKET_KEYSTORE$POCKET_PASSWORD$POCKET_ALIAS" ]; then
-            echo 'Incomplete owner signing configuration'; exit 1
-          else
-            echo "::warning::Test signing only; configure owner signing secrets before installing a permanent production baseline."
-            echo 'TEST ONLY: signing key not persistent; do not rely on in-place updates.' > release/signing-mode.txt
-          fi
+          test -n "$POCKET_KEYSTORE" && test -n "$POCKET_PASSWORD" && test -n "$POCKET_ALIAS"
+          [[ "$POCKET_SIGNER" =~ ^[0-9a-f]{64}$ ]]
+          key="$(mktemp "$RUNNER_TEMP/pocket-owner-XXXXXX")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$POCKET_KEYSTORE" | base64 --decode > "$key"
+          "$bt/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias "$POCKET_ALIAS" --ks-pass env:POCKET_PASSWORD --key-pass env:POCKET_PASSWORD --out release/signed.apk "$apk"
+          mv release/signed.apk "$apk"
           "$bt/apksigner" verify --verbose --print-certs "$apk" | tee release/certificate.txt
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' release/certificate.txt)"
+          if [ "$actual" != "$POCKET_SIGNER" ]; then
+            echo "::error::APK signer does not match permanent owner certificate."
+            exit 1
+          fi
+          echo 'Permanent owner key signing verified.' > release/signing-mode.txt
           "$bt/aapt" dump badging "$apk" | grep "package: name='com.pocketstudio.ide'"
           python3 - <<'PY'
           from pathlib import Path
